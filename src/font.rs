@@ -1,0 +1,807 @@
+//! 5x9 bitmap font plus the software drawing primitives used by everything else.
+//! Row layout of a glyph (9 rows, 5 bits wide, bit 4 = leftmost pixel):
+//! row 0 accent zone (accents on capital letters)
+//! rows 1..7 capital letters + digits (baseline = bottom of row 7)
+//! rows 3..7 lowercase x-height
+//! row 8 descender zone (g j p q y , ; _)
+//! Accented Latin-1 letters are composed at startup from a base letter and
+//! accent pixel masks, so the tables stay small.
+
+use std::sync::OnceLock;
+
+/// UI font scale (1 font pixel = S real pixels)
+pub const S: i32 = 2;
+
+pub const CELL_W: i32 = 6 * S; // one terminal cell: 5 px glyph + 1 px gap
+pub const CELL_H: i32 = 10 * S; // 9 px glyph + 1 px gap
+
+// colors (argb, like the reference app)
+pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32
+}
+
+pub const BG_TERM: u32 = rgb(0, 0, 0);
+pub const FG_TERM: u32 = rgb(232, 232, 238);
+pub const SEL: u32 = rgb(30, 105, 125);
+pub const CURSOR: u32 = rgb(85, 255, 255);
+
+// ASCII 32..=126 in the original 7-row format (rows 0..6); the builder shifts
+// everything down one row into the 9-row cell. Lowercase sits on rows 2..6
+// here (x-height), caps on all 7 rows.
+#[rustfmt::skip]
+const GLYPH7: [[u8; 7]; 95] = [
+    [0x00,0x00,0x00,0x00,0x00,0x00,0x00], // ' '
+    [0x04,0x04,0x04,0x04,0x04,0x00,0x04], // !
+    [0x0A,0x0A,0x00,0x00,0x00,0x00,0x00], // "
+    [0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A], // #
+    [0x04,0x0F,0x14,0x0E,0x05,0x1E,0x04], // $
+    [0x19,0x1A,0x02,0x04,0x08,0x0B,0x13], // %
+    [0x0C,0x12,0x14,0x08,0x15,0x12,0x0D], // &
+    [0x04,0x04,0x00,0x00,0x00,0x00,0x00], // '
+    [0x02,0x04,0x08,0x08,0x08,0x04,0x02], // (
+    [0x08,0x04,0x02,0x02,0x02,0x04,0x08], // )
+    [0x00,0x15,0x0E,0x1F,0x0E,0x15,0x00], // *
+    [0x00,0x04,0x04,0x1F,0x04,0x04,0x00], // +
+    [0x00,0x00,0x00,0x00,0x00,0x04,0x08], // ,
+    [0x00,0x00,0x00,0x1F,0x00,0x00,0x00], // -
+    [0x00,0x00,0x00,0x00,0x00,0x04,0x04], // .
+    [0x01,0x02,0x02,0x04,0x08,0x08,0x10], // /
+    [0x0E,0x11,0x13,0x15,0x19,0x11,0x0E], // 0
+    [0x04,0x0C,0x04,0x04,0x04,0x04,0x1F], // 1
+    [0x0E,0x11,0x01,0x06,0x08,0x11,0x1F], // 2
+    [0x0E,0x11,0x01,0x06,0x01,0x11,0x0E], // 3
+    [0x03,0x05,0x09,0x11,0x1F,0x01,0x01], // 4
+    [0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E], // 5
+    [0x06,0x08,0x10,0x1E,0x11,0x11,0x0E], // 6
+    [0x1F,0x11,0x01,0x02,0x04,0x04,0x04], // 7
+    [0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E], // 8
+    [0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C], // 9
+    [0x00,0x04,0x04,0x00,0x00,0x04,0x04], // :
+    [0x00,0x00,0x00,0x00,0x00,0x00,0x00], // ; (direct 9-row)
+    [0x02,0x04,0x08,0x10,0x08,0x04,0x02], // <
+    [0x00,0x00,0x1F,0x00,0x00,0x1F,0x00], // =
+    [0x08,0x04,0x02,0x01,0x02,0x04,0x08], // >
+    [0x0E,0x11,0x01,0x06,0x04,0x00,0x04], // ?
+    [0x0E,0x11,0x17,0x15,0x17,0x10,0x0E], // @
+    [0x0E,0x11,0x1F,0x11,0x11,0x11,0x11], // A
+    [0x1E,0x11,0x1E,0x11,0x11,0x11,0x1E], // B
+    [0x0E,0x11,0x10,0x10,0x10,0x11,0x0E], // C
+    [0x1E,0x11,0x11,0x11,0x11,0x11,0x1E], // D
+    [0x1F,0x10,0x1C,0x10,0x10,0x10,0x1F], // E
+    [0x1F,0x10,0x1C,0x10,0x10,0x10,0x10], // F
+    [0x0F,0x10,0x13,0x11,0x11,0x11,0x0E], // G
+    [0x11,0x11,0x1F,0x11,0x11,0x11,0x11], // H
+    [0x0E,0x04,0x04,0x04,0x04,0x04,0x0E], // I
+    [0x01,0x01,0x01,0x01,0x01,0x11,0x0E], // J
+    [0x11,0x12,0x1C,0x12,0x11,0x11,0x11], // K
+    [0x10,0x10,0x10,0x10,0x10,0x10,0x1F], // L
+    [0x11,0x1B,0x15,0x11,0x11,0x11,0x11], // M
+    [0x11,0x19,0x15,0x13,0x11,0x11,0x11], // N
+    [0x0E,0x11,0x11,0x11,0x11,0x11,0x0E], // O
+    [0x1E,0x11,0x1E,0x10,0x10,0x10,0x10], // P
+    [0x0E,0x11,0x11,0x11,0x11,0x12,0x0D], // Q
+    [0x1E,0x11,0x1E,0x11,0x11,0x11,0x11], // R
+    [0x0F,0x10,0x0E,0x01,0x01,0x11,0x0E], // S
+    [0x1F,0x04,0x04,0x04,0x04,0x04,0x04], // T
+    [0x11,0x11,0x11,0x11,0x11,0x11,0x0E], // U
+    [0x11,0x11,0x11,0x11,0x0A,0x0A,0x04], // V
+    [0x11,0x11,0x11,0x11,0x15,0x1B,0x11], // W
+    [0x11,0x0A,0x04,0x0A,0x11,0x11,0x11], // X
+    [0x11,0x0A,0x04,0x04,0x04,0x04,0x04], // Y
+    [0x1F,0x01,0x02,0x04,0x08,0x10,0x1F], // Z
+    [0x0E,0x08,0x08,0x08,0x08,0x08,0x0E], // [
+    [0x10,0x08,0x08,0x04,0x02,0x02,0x01], // \ (kept for the table)
+    [0x0E,0x02,0x02,0x02,0x02,0x02,0x0E], // ]
+    [0x04,0x0A,0x11,0x00,0x00,0x00,0x00], // ^
+    [0x00,0x00,0x00,0x00,0x00,0x00,0x1F], // _ (direct 9-row)
+    [0x08,0x04,0x00,0x00,0x00,0x00,0x00], // ` (direct 9-row)
+    [0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F], // a
+    [0x10,0x10,0x1E,0x11,0x11,0x11,0x1E], // b
+    [0x00,0x00,0x0E,0x11,0x10,0x11,0x0E], // c
+    [0x01,0x01,0x0F,0x11,0x11,0x11,0x0F], // d
+    [0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E], // e
+    [0x06,0x08,0x1C,0x08,0x08,0x08,0x08], // f
+    [0x00,0x00,0x00,0x00,0x00,0x00,0x00], // g (direct 9-row)
+    [0x10,0x10,0x1E,0x11,0x11,0x11,0x11], // h
+    [0x04,0x00,0x04,0x04,0x04,0x04,0x04], // i
+    [0x00,0x00,0x00,0x00,0x00,0x00,0x00], // j (direct 9-row)
+    [0x10,0x10,0x12,0x14,0x18,0x14,0x12], // k
+    [0x04,0x04,0x04,0x04,0x04,0x04,0x04], // l
+    [0x00,0x00,0x1F,0x15,0x15,0x15,0x15], // m
+    [0x00,0x00,0x1E,0x11,0x11,0x11,0x11], // n
+    [0x00,0x00,0x0E,0x11,0x11,0x11,0x0E], // o
+    [0x00,0x00,0x00,0x00,0x00,0x00,0x00], // p (direct 9-row)
+    [0x00,0x00,0x00,0x00,0x00,0x00,0x00], // q (direct 9-row)
+    [0x00,0x00,0x16,0x19,0x10,0x10,0x10], // r
+    [0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E], // s
+    [0x04,0x04,0x1E,0x04,0x04,0x04,0x08], // t
+    [0x00,0x00,0x11,0x11,0x11,0x11,0x0E], // u
+    [0x00,0x00,0x11,0x11,0x11,0x0A,0x04], // v
+    [0x00,0x00,0x11,0x15,0x15,0x15,0x0A], // w
+    [0x00,0x00,0x11,0x0A,0x04,0x0A,0x11], // x
+    [0x00,0x00,0x00,0x00,0x00,0x00,0x00], // y (direct 9-row)
+    [0x00,0x00,0x1F,0x02,0x04,0x08,0x1F], // z
+    [0x06,0x08,0x08,0x10,0x08,0x08,0x06], // {
+    [0x04,0x04,0x04,0x04,0x04,0x04,0x04], // |
+    [0x0C,0x02,0x02,0x01,0x02,0x02,0x0C], // }
+    [0x00,0x00,0x08,0x15,0x02,0x00,0x00], // ~
+];
+
+// Glyphs that need the descender row (row 8) or sit outside the shifted
+// ASCII layout. Applied after the shifted ASCII table.
+#[rustfmt::skip]
+const DIRECT9: &[(u32, [u8; 9])] = &[
+    (b'g' as u32, [0x00,0x00,0x00,0x0F,0x11,0x11,0x0F,0x01,0x0E]),
+    (b'j' as u32, [0x00,0x04,0x00,0x04,0x04,0x04,0x04,0x04,0x18]),
+    (b'p' as u32, [0x00,0x00,0x00,0x1E,0x11,0x11,0x1E,0x10,0x10]),
+    (b'q' as u32, [0x00,0x00,0x00,0x0F,0x11,0x11,0x0F,0x01,0x01]),
+    (b'y' as u32, [0x00,0x00,0x00,0x11,0x11,0x0A,0x04,0x04,0x08]),
+    (b',' as u32, [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x04,0x08]),
+    (b';' as u32, [0x00,0x00,0x04,0x04,0x00,0x00,0x04,0x04,0x08]),
+    (b'_' as u32, [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x1F]),
+    (b'`' as u32, [0x08,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00]),
+    (0x00B5,      [0x00,0x00,0x00,0x11,0x11,0x11,0x11,0x13,0x01]), // µ
+    (0x00C6,      [0x00,0x1F,0x11,0x1E,0x14,0x18,0x14,0x12,0x00]), // Æ
+    (0x00DF,      [0x00,0x0E,0x11,0x10,0x0E,0x11,0x11,0x0F,0x00]), // ß
+    (0x00E6,      [0x00,0x00,0x00,0x1A,0x15,0x1A,0x14,0x0A,0x00]), // æ
+    // accented i keeps its stem but drops the dot
+    (0x00CC,      [0x00,0x08,0x04,0x04,0x04,0x04,0x04,0x04,0x00]), // ì
+    (0x00CD,      [0x00,0x02,0x04,0x04,0x04,0x04,0x04,0x04,0x00]), // í
+    (0x00CE,      [0x00,0x04,0x0A,0x04,0x04,0x04,0x04,0x04,0x00]), // î
+    (0x00CF,      [0x00,0x0A,0x00,0x04,0x04,0x04,0x04,0x04,0x00]), // ï
+];
+
+const N: (u8, u8) = (255, 0); // sentinel: no accent pixel
+const CG: [(u8, u8); 5] = [(0, 0x0C), N, N, N, N]; // cap grave
+const CA: [(u8, u8); 5] = [(0, 0x06), N, N, N, N]; // cap acute
+const CC: [(u8, u8); 5] = [(0, 0x04), N, N, N, N]; // cap circumflex
+const CT: [(u8, u8); 5] = [(0, 0x15), N, N, N, N]; // cap tilde
+const CD: [(u8, u8); 5] = [(0, 0x0A), N, N, N, N]; // cap diaeresis
+const CR: [(u8, u8); 5] = [(0, 0x04), N, N, N, N]; // cap ring (dot)
+const CED: [(u8, u8); 5] = [(8, 0x08), N, N, N, N]; // cedilla
+const LG: [(u8, u8); 5] = [(1, 0x08), (2, 0x04), N, N, N]; // lower grave
+const LA: [(u8, u8); 5] = [(1, 0x02), (2, 0x04), N, N, N]; // lower acute
+const LC: [(u8, u8); 5] = [(1, 0x04), (2, 0x0A), N, N, N]; // lower circumflex
+const LT: [(u8, u8); 5] = [(1, 0x0A), (2, 0x04), N, N, N]; // lower tilde
+const LD: [(u8, u8); 5] = [(1, 0x0A), N, N, N, N]; // lower diaeresis
+const LR: [(u8, u8); 5] = [(1, 0x04), N, N, N, N]; // lower ring (dot)
+const SL: [(u8, u8); 5] = [(1, 0x01), (2, 0x02), (3, 0x04), (4, 0x08), (5, 0x10)];
+const SLL: [(u8, u8); 5] = [(4, 0x02), (5, 0x04), (6, 0x08), (7, 0x10), N];
+
+// (char, base ASCII letter, accent masks OR-ed onto the composed glyph)
+const COMPOSE: &[(u32, u8, [(u8, u8); 5])] = &[
+    (0x00C0, b'A', CG), (0x00C1, b'A', CA), (0x00C2, b'A', CC), (0x00C3, b'A', CT),
+    (0x00C4, b'A', CD), (0x00C5, b'A', CR),
+    (0x00C8, b'E', CG), (0x00C9, b'E', CA), (0x00CA, b'E', CC), (0x00CB, b'E', CD),
+    (0x00D1, b'N', CT), (0x00C7, b'C', CED),
+    (0x00D2, b'O', CG), (0x00D3, b'O', CA), (0x00D4, b'O', CC), (0x00D5, b'O', CT),
+    (0x00D6, b'O', CD), (0x00D8, b'O', SL),
+    (0x00D9, b'U', CG), (0x00DA, b'U', CA), (0x00DB, b'U', CC), (0x00DC, b'U', CD),
+    (0x00DD, b'Y', CA),
+    (0x00E0, b'a', LG), (0x00E1, b'a', LA), (0x00E2, b'a', LC), (0x00E3, b'a', LT),
+    (0x00E4, b'a', LD), (0x00E5, b'a', LR),
+    (0x00E8, b'e', LG), (0x00E9, b'e', LA), (0x00EA, b'e', LC), (0x00EB, b'e', LD),
+    (0x00F1, b'n', LT),
+    (0x00F2, b'o', LG), (0x00F3, b'o', LA), (0x00F4, b'o', LC), (0x00F5, b'o', LT),
+    (0x00F6, b'o', LD), (0x00F8, b'o', SLL),
+    (0x00F9, b'u', LG), (0x00FA, b'u', LA), (0x00FB, b'u', LC), (0x00FC, b'u', LD),
+    (0x00FD, b'y', LA), (0x00FF, b'y', LD), (0x00E7, b'c', CED),
+];
+
+// Box drawing, block elements, arrows and other symbols a terminal meets.
+#[rustfmt::skip]
+const EXTRA9: &[(u32, [u8; 9])] = &[
+    (0x25A0, [0x00,0x00,0x1F,0x1F,0x1F,0x1F,0x1F,0x1F,0x00]), // ■
+    (0x25A1, [0x00,0x1F,0x11,0x11,0x11,0x11,0x11,0x1F,0x00]), // □
+    (0x25CB, [0x00,0x00,0x0E,0x11,0x11,0x11,0x11,0x0E,0x00]), // ○
+    (0x25CF, [0x00,0x00,0x0E,0x1F,0x1F,0x1F,0x1F,0x0E,0x00]), // ●
+    (0x25C6, [0x00,0x00,0x04,0x0E,0x1F,0x0E,0x04,0x00,0x00]), // ◆
+    (0x00B7, [0x00,0x00,0x00,0x00,0x00,0x04,0x00,0x00,0x00]), // ·
+    (0x2022, [0x00,0x00,0x00,0x00,0x06,0x0F,0x0F,0x06,0x00]), // •
+    // arrows and marks
+    (0x2190, [0x00,0x00,0x04,0x08,0x1F,0x08,0x04,0x00,0x00]), // ←
+    (0x2191, [0x00,0x04,0x0E,0x15,0x04,0x04,0x04,0x04,0x00]), // ↑
+    (0x2192, [0x00,0x00,0x04,0x02,0x1F,0x02,0x04,0x00,0x00]), // →
+    (0x2193, [0x00,0x04,0x04,0x04,0x04,0x15,0x0E,0x04,0x00]), // ↓
+    (0x2713, [0x00,0x00,0x00,0x01,0x02,0x14,0x08,0x00,0x00]), // ✓
+    // Latin-1 punctuation and symbols
+    (0x00A1, [0x04,0x04,0x00,0x04,0x04,0x04,0x04,0x04,0x00]), // ¡
+    (0x00A2, [0x00,0x04,0x0E,0x14,0x10,0x14,0x0E,0x04,0x00]), // ¢
+    (0x00A3, [0x00,0x04,0x0E,0x14,0x1C,0x10,0x1E,0x00,0x00]), // £
+    (0x00A4, [0x00,0x11,0x0E,0x1F,0x0E,0x1F,0x0E,0x11,0x00]), // ¤
+    (0x00A5, [0x00,0x11,0x0A,0x04,0x1F,0x04,0x1F,0x00,0x00]), // ¥
+    (0x00A6, [0x04,0x04,0x04,0x00,0x00,0x04,0x04,0x04,0x00]), // ¦
+    (0x00A7, [0x00,0x0E,0x01,0x0E,0x10,0x0E,0x11,0x0E,0x00]), // §
+    (0x00A8, [0x0A,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00]), // ¨
+    (0x00A9, [0x00,0x0E,0x11,0x15,0x14,0x15,0x11,0x0E,0x00]), // ©
+    (0x00AA, [0x00,0x0E,0x11,0x0F,0x01,0x0F,0x00,0x00,0x00]), // ª
+    (0x00AB, [0x00,0x00,0x00,0x0A,0x14,0x0A,0x00,0x00,0x00]), // «
+    (0x00AC, [0x00,0x00,0x00,0x1E,0x02,0x00,0x00,0x00,0x00]), // ¬
+    (0x00AE, [0x00,0x0E,0x11,0x15,0x14,0x15,0x11,0x0E,0x00]), // ®
+    (0x00AF, [0x1F,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00]), // ¯
+    (0x00B0, [0x00,0x0E,0x0A,0x0E,0x00,0x00,0x00,0x00,0x00]), // °
+    (0x00B1, [0x00,0x00,0x04,0x1F,0x04,0x00,0x1F,0x00,0x00]), // ±
+    (0x00B4, [0x02,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00]), // ´
+    (0x00B8, [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x04,0x08]), // ¸
+    (0x00BA, [0x00,0x0E,0x11,0x11,0x0E,0x00,0x1F,0x00,0x00]), // º
+    (0x00BB, [0x00,0x00,0x00,0x0A,0x05,0x0A,0x00,0x00,0x00]), // »
+    (0x00BF, [0x04,0x04,0x00,0x04,0x06,0x01,0x11,0x0E,0x00]), // ¿
+    (0x00D7, [0x00,0x00,0x11,0x0A,0x04,0x0A,0x11,0x00,0x00]), // ×
+    (0x00F7, [0x00,0x00,0x04,0x00,0x1F,0x00,0x04,0x00,0x00]), // ÷
+    (0x00B9, [0x00,0x04,0x0C,0x04,0x00,0x00,0x00,0x00,0x00]), // ¹
+    (0x00B2, [0x00,0x0E,0x01,0x0E,0x00,0x00,0x00,0x00,0x00]), // ²
+    (0x00B3, [0x00,0x1E,0x01,0x0E,0x00,0x00,0x00,0x00,0x00]), // ³
+    (0x00BC, [0x00,0x04,0x04,0x08,0x14,0x12,0x0C,0x00,0x00]), // ¼
+    (0x00BD, [0x00,0x04,0x04,0x08,0x14,0x0E,0x01,0x0E,0x00]), // ½
+    (0x00BE, [0x00,0x0E,0x01,0x0A,0x10,0x12,0x14,0x0B,0x00]), // ¾
+    (0x20AC, [0x00,0x0E,0x12,0x1C,0x12,0x10,0x0E,0x00,0x00]), // €
+    (0x2260, [0x00,0x00,0x02,0x1F,0x04,0x1F,0x00,0x00,0x00]), // ≠
+    (0x2261, [0x00,0x00,0x00,0x1F,0x00,0x1F,0x00,0x1F,0x00]), // ≡
+    (0x2264, [0x00,0x00,0x02,0x04,0x08,0x10,0x1F,0x00,0x00]), // ≤
+    (0x2265, [0x00,0x00,0x08,0x04,0x02,0x01,0x1F,0x00,0x00]), // ≥
+    (0x03C0, [0x00,0x1F,0x0A,0x0A,0x0A,0x0A,0x0A,0x00,0x00]), // π
+    (0x2070, [0x00,0x0E,0x0A,0x0A,0x0A,0x0E,0x00,0x00,0x00]), // ⁰
+    (0x2074, [0x00,0x0A,0x0A,0x0E,0x02,0x02,0x00,0x00,0x00]), // ⁴
+    (0x2075, [0x00,0x0E,0x08,0x0E,0x02,0x0E,0x00,0x00,0x00]), // ⁵
+    (0x2076, [0x00,0x0E,0x08,0x0E,0x0A,0x0E,0x00,0x00,0x00]), // ⁶
+    (0x2077, [0x00,0x0E,0x02,0x04,0x04,0x04,0x00,0x00,0x00]), // ⁷
+    (0x2078, [0x00,0x0E,0x0A,0x0E,0x0A,0x0E,0x00,0x00,0x00]), // ⁸
+    (0x2079, [0x00,0x0E,0x0A,0x0E,0x02,0x0E,0x00,0x00,0x00]), // ⁹
+    (0x25B2, [0x00,0x00,0x04,0x04,0x0E,0x0E,0x1F,0x00,0x00]), // ▲
+    (0x25BC, [0x00,0x00,0x1F,0x0E,0x0E,0x04,0x04,0x00,0x00]), // ▼
+    (0x21B5, [0x00,0x01,0x01,0x05,0x09,0x1F,0x08,0x04,0x00]), // ↵
+    (0x2026, [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x15,0x00]), // …
+    // DEC special graphics line segments
+    (0x23BA, [0x00,0x1F,0x00,0x00,0x00,0x00,0x00,0x00,0x00]), // ⎺
+    (0x23BB, [0x00,0x00,0x1F,0x00,0x00,0x00,0x00,0x00,0x00]), // ⎻
+    (0x23BC, [0x00,0x00,0x00,0x00,0x1F,0x00,0x00,0x00,0x00]), // ⎼
+    (0x23BD, [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x1F,0x00]), // ⎽
+];
+
+const TOFU: [u8; 9] = [0x00, 0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F, 0x00];
+
+fn shift9(g: &[u8; 7]) -> [u8; 9] {
+    let mut out = [0u8; 9];
+    out[1..8].copy_from_slice(g);
+    out
+}
+
+fn build() -> [[u8; 9]; 256] {
+    let mut m = [TOFU; 256];
+    m[0xA0] = [0; 9];
+    for (i, g) in GLYPH7.iter().enumerate() {
+        m[32 + i] = shift9(g);
+    }
+    for &(ch, g) in DIRECT9.iter().chain(EXTRA9) {
+        if ch < 256 {
+            m[ch as usize] = g;
+        }
+    }
+    for &(ch, base, acc) in COMPOSE {
+        let mut g = shift9(&GLYPH7[(base - b' ') as usize]);
+        for &(row, mask) in &acc {
+            if row < 9 && mask != 0 {
+                g[row as usize] |= mask;
+            }
+        }
+        m[ch as usize] = g;
+    }
+    m
+}
+
+static LOW: OnceLock<[[u8; 9]; 256]> = OnceLock::new();
+
+/// Glyph for a char; unknown chars (CJK etc.) render as a hollow box.
+pub fn glyph(ch: u32) -> &'static [u8; 9] {
+    if ch < 256 {
+        &LOW.get_or_init(build)[ch as usize]
+    } else {
+        EXTRA9.iter().find(|(c, _)| *c == ch).map_or(&TOFU, |(_, g)| g)
+    }
+}
+
+/// Arms of a box drawing char as (up, down, left, right); 1 = light, 2 = heavy.
+fn box_arms(ch: u32) -> Option<(u8, u8, u8, u8)> {
+    Some(match ch {
+        0x2500 => (0, 0, 1, 1),
+        0x2501 => (0, 0, 2, 2),
+        0x2502 => (1, 1, 0, 0),
+        0x2503 => (2, 2, 0, 0),
+        0x250C | 0x256D => (0, 1, 0, 1),
+        0x250F => (0, 2, 0, 2),
+        0x2510 | 0x256E => (0, 1, 1, 0),
+        0x2513 => (0, 2, 2, 0),
+        0x2514 | 0x2570 => (1, 0, 0, 1),
+        0x2517 => (2, 0, 0, 2),
+        0x2518 | 0x256F => (1, 0, 1, 0),
+        0x251B => (2, 0, 2, 0),
+        0x251C => (1, 1, 0, 1),
+        0x2523 => (2, 2, 0, 2),
+        0x2524 => (1, 1, 1, 0),
+        0x252B => (2, 2, 2, 0),
+        0x252C => (0, 1, 1, 1),
+        0x2533 => (0, 2, 2, 2),
+        0x2534 => (1, 0, 1, 1),
+        0x253B => (2, 0, 2, 2),
+        0x253C => (1, 1, 1, 1),
+        0x254B => (2, 2, 2, 2),
+        0x2574 => (0, 0, 1, 0),
+        0x2575 => (1, 0, 0, 0),
+        0x2576 => (0, 0, 0, 1),
+        0x2577 => (0, 1, 0, 0),
+        _ => return None,
+    })
+}
+
+fn double_arms(ch: u32) -> Option<(bool, bool, bool, bool)> {
+    let (u, d, l, r) = match ch {
+        0x2550 => (0, 0, 1, 1),
+        0x2551 => (1, 1, 0, 0),
+        0x2554 => (0, 1, 0, 1),
+        0x2557 => (0, 1, 1, 0),
+        0x255A => (1, 0, 0, 1),
+        0x255D => (1, 0, 1, 0),
+        0x2560 => (1, 1, 0, 1),
+        0x2563 => (1, 1, 1, 0),
+        0x2566 => (0, 1, 1, 1),
+        0x2569 => (1, 0, 1, 1),
+        0x256C => (1, 1, 1, 1),
+        _ => return None,
+    };
+    Some((u == 1, d == 1, l == 1, r == 1))
+}
+
+fn is_procedural(ch: u32) -> bool {
+    matches!(ch, 0x2580..=0x259F | 0x2800..=0x28FF) || box_arms(ch).is_some() || double_arms(ch).is_some()
+}
+
+/// Terminal character width: 0 = combining/zero-width, 2 = East Asian wide.
+pub fn char_width(c: u32) -> usize {
+    match c {
+        0 | 0x7F => 0,
+        0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x200B..=0x200F
+        | 0x2060..=0x2064 | 0x20D0..=0x20F0 | 0xFE00..=0xFE0F | 0xFEFF => 0,
+        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+// 256-color palette
+
+static PALETTE: OnceLock<[u32; 256]> = OnceLock::new();
+
+pub fn palette() -> &'static [u32; 256] {
+    PALETTE.get_or_init(|| {
+        let mut p = [0u32; 256];
+        let base: [(u8, u8, u8); 16] = [
+            (28, 28, 34), (222, 86, 86), (86, 196, 106), (240, 216, 96),
+            (96, 144, 240), (216, 108, 216), (86, 216, 216), (196, 196, 204),
+            (88, 88, 96), (255, 120, 120), (120, 240, 140), (255, 244, 140),
+            (140, 180, 255), (255, 140, 255), (140, 240, 240), (240, 240, 246),
+        ];
+        for (i, &(r, g, b)) in base.iter().enumerate() {
+            p[i] = rgb(r, g, b);
+        }
+        let lv = [0u8, 95, 135, 175, 215, 255];
+        let mut i = 16;
+        for r in lv {
+            for g in lv {
+                for b in lv {
+                    p[i] = rgb(r, g, b);
+                    i += 1;
+                }
+            }
+        }
+        for j in 0..24u32 {
+            let v = (8 + 10 * j) as u8;
+            p[i] = rgb(v, v, v);
+            i += 1;
+        }
+        p
+    })
+}
+
+/// Nearest palette index for a truecolor value (SGR 38;2 / 48;2).
+pub fn quantize(r: u8, g: u8, b: u8) -> u8 {
+    let (r, g, b) = (r as i32, g as i32, b as i32);
+    let pal = palette();
+    let mut best = 0u8;
+    let mut bd = i32::MAX;
+    for (i, &c) in pal.iter().enumerate() {
+        let (pr, pg, pb) = ((c >> 16) as i32 & 0xFF, (c >> 8) as i32 & 0xFF, c as i32 & 0xFF);
+        let d = (pr - r) * (pr - r) + (pg - g) * (pg - g) + (pb - b) * (pb - b);
+        if d < bd {
+            bd = d;
+            best = i as u8;
+        }
+    }
+    best
+}
+
+// drawing
+
+/// Blend `src` over `dst`, `a` in 0..=256.
+fn mix(dst: u32, src: u32, a: u32) -> u32 {
+    let rb = ((src & 0xFF00FF) * a + (dst & 0xFF00FF) * (256 - a)) >> 8;
+    let g = ((src & 0x00FF00) * a + (dst & 0x00FF00) * (256 - a)) >> 8;
+    0xFF00_0000 | (rb & 0xFF00FF) | (g & 0x00FF00)
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn hit(&self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+pub struct Canvas<'a> {
+    pub w: i32,
+    pub h: i32,
+    px: &'a mut [u32],
+    // drawable area (x0, y0, x1, y1), always inside the buffer
+    clip: (i32, i32, i32, i32),
+}
+
+/// Blend `c` into every pixel of `row`, exactly like `mix`.
+#[cfg(target_arch = "x86_64")]
+fn blend_row(row: &mut [u32], c: u32, a: u32) {
+    use std::arch::x86_64::*;
+    let mut quads = row.chunks_exact_mut(4);
+    // SAFETY: SSE2 is part of x86_64; loads and stores are unaligned and stay
+    // inside the four-pixel chunk.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let inv = _mm_set1_epi16((256 - a) as i16);
+        // the source term is the same for every pixel
+        let src = _mm_mullo_epi16(_mm_unpacklo_epi8(_mm_set1_epi32(c as i32), zero), _mm_set1_epi16(a as i16));
+        let opaque = _mm_set1_epi32(0xFF00_0000u32 as i32);
+        for q in &mut quads {
+            let ptr = q.as_mut_ptr().cast::<__m128i>();
+            let d = _mm_loadu_si128(ptr);
+            // 8-bit channels widened to 16: at most 255 * 256, no overflow
+            let lo = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(d, zero), inv), src);
+            let hi = _mm_add_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(d, zero), inv), src);
+            let out = _mm_packus_epi16(_mm_srli_epi16(lo, 8), _mm_srli_epi16(hi, 8));
+            _mm_storeu_si128(ptr, _mm_or_si128(out, opaque));
+        }
+    }
+    for p in quads.into_remainder() {
+        *p = mix(*p, c, a);
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn blend_row(row: &mut [u32], c: u32, a: u32) {
+    for p in row {
+        *p = mix(*p, c, a);
+    }
+}
+
+/// A 5-bit glyph row scaled by `k`, as a pixel mask with bit 0 leftmost.
+const fn spread(bits: u8, k: i32) -> u64 {
+    let mut out = 0;
+    let mut i = 0;
+    while i < 5 {
+        if bits & (0x10 >> i) != 0 {
+            out |= ((1u64 << k) - 1) << (i * k);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `spread` for the UI scale, computed at compile time.
+const SPREAD_S: [u64; 32] = {
+    let mut t = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        t[i] = spread(i as u8, S);
+        i += 1;
+    }
+    t
+};
+
+impl<'a> Canvas<'a> {
+    pub fn new(w: i32, h: i32, px: &'a mut [u32]) -> Self {
+        assert!(w >= 0 && h >= 0 && px.len() >= w as usize * h as usize);
+        Self { w, h, px, clip: (0, 0, w, h) }
+    }
+
+    /// Restrict all drawing to `r`, or to the whole buffer with `None`.
+    pub fn set_clip(&mut self, r: Option<Rect>) {
+        self.clip = match r {
+            Some(r) => (r.x.max(0), r.y.max(0), (r.x + r.w).min(self.w), (r.y + r.h).min(self.h)),
+            None => (0, 0, self.w, self.h),
+        };
+    }
+
+    /// The clipped part of a rectangle as (x0, y0, x1, y1), if any is left.
+    fn clipped(&self, x: i32, y: i32, w: i32, h: i32) -> Option<(usize, usize, usize, usize)> {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let (x0, y0) = (x.max(cx0), y.max(cy0));
+        let (x1, y1) = ((x + w).min(cx1), (y + h).min(cy1));
+        (x0 < x1 && y0 < y1).then_some((x0 as usize, y0 as usize, x1 as usize, y1 as usize))
+    }
+
+    pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        let Some((x0, y0, x1, y1)) = self.clipped(x, y, w, h) else { return };
+        let stride = self.w as usize;
+        for row in self.px[y0 * stride..y1 * stride].chunks_exact_mut(stride) {
+            row[x0..x1].fill(c);
+        }
+    }
+
+    pub fn blend(&mut self, x: i32, y: i32, c: u32, a: u32) {
+        let (x0, y0, x1, y1) = self.clip;
+        if x >= x0 && y >= y0 && x < x1 && y < y1 {
+            let p = &mut self.px[(y * self.w + x) as usize];
+            *p = mix(*p, c, a);
+        }
+    }
+
+    pub fn blend_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: u32, a: u32) {
+        let Some((x0, y0, x1, y1)) = self.clipped(x, y, w, h) else { return };
+        let stride = self.w as usize;
+        for row in self.px[y0 * stride..y1 * stride].chunks_exact_mut(stride) {
+            blend_row(&mut row[x0..x1], c, a);
+        }
+    }
+
+    /// Anti-aliased rounded rectangle.
+    pub fn round_rect(&mut self, r: Rect, radius: i32, c: u32) {
+        let k = radius.min(r.w / 2).min(r.h / 2);
+        self.rect(r.x, r.y + k, r.w, r.h - 2 * k, c);
+        for j in 0..k {
+            let (top, bot) = (r.y + j, r.y + r.h - 1 - j);
+            self.rect(r.x + k, top, r.w - 2 * k, 1, c);
+            self.rect(r.x + k, bot, r.w - 2 * k, 1, c);
+            for i in 0..k {
+                let (dx, dy) = ((k - i) as f32 - 0.5, (k - j) as f32 - 0.5);
+                let cover = (k as f32 + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                let a = (cover * 256.0) as u32;
+                if a == 0 {
+                    continue;
+                }
+                for (px, py) in [
+                    (r.x + i, top),
+                    (r.x + r.w - 1 - i, top),
+                    (r.x + i, bot),
+                    (r.x + r.w - 1 - i, bot),
+                ] {
+                    self.blend(px, py, c, a);
+                }
+            }
+        }
+    }
+
+    /// Each glyph row becomes one pixel mask, filled run by run on `k` lines.
+    fn glyph_bits(&mut self, x: i32, y: i32, g: &[u8; 9], k: i32, c: u32, bold: bool) {
+        // clip the whole glyph once instead of once per lit pixel
+        let width = 5 * k + i32::from(bold);
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let inside = x >= cx0 && y >= cy0 && x + width <= cx1 && y + 9 * k <= cy1;
+        for (row, &bits) in g.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            let mut mask = if k == S { SPREAD_S[usize::from(bits & 31)] } else { spread(bits, k) };
+            if bold {
+                mask |= mask << 1;
+            }
+            let py = y + row as i32 * k;
+            while mask != 0 {
+                let start = mask.trailing_zeros();
+                let len = (mask >> start).trailing_ones();
+                mask &= !(((1u64 << len) - 1) << start);
+                if inside {
+                    let mut o = (py * self.w + x) as usize + start as usize;
+                    for _ in 0..k {
+                        self.px[o..o + len as usize].fill(c);
+                        o += self.w as usize;
+                    }
+                } else {
+                    self.rect(x + start as i32, py, len as i32, k, c);
+                }
+            }
+        }
+    }
+
+    /// Draw one glyph. Bold is a 1 px double strike.
+    pub fn glyph(&mut self, x: i32, y: i32, ch: u32, k: i32, c: u32, bold: bool) {
+        if ch >= 0x2500 && is_procedural(ch) {
+            self.shape(x, y, ch, k, c);
+            return;
+        }
+        self.glyph_bits(x, y, glyph(ch), k, c, bold);
+    }
+
+    /// Box lines, blocks and braille fill the whole cell so neighbours connect.
+    fn shape(&mut self, x: i32, y: i32, ch: u32, k: i32, c: u32) {
+        let (w, h) = (6 * k, 10 * k);
+        let (cx, cy) = (x + 2 * k, y + 4 * k);
+        if let Some((u, d, l, r)) = box_arms(ch) {
+            let t = |a: u8| i32::from(a) * k;
+            if u > 0 {
+                self.rect(cx, y, t(u), cy + k - y, c);
+            }
+            if d > 0 {
+                self.rect(cx, cy, t(d), y + h - cy, c);
+            }
+            if l > 0 {
+                self.rect(x, cy, cx + k - x, t(l), c);
+            }
+            if r > 0 {
+                self.rect(cx, cy, x + w - cx, t(r), c);
+            }
+        } else if let Some((u, d, l, r)) = double_arms(ch) {
+            // where a stroke starts depends on which perpendicular arm it joins
+            let at = |mid: i32, a: bool, av: i32, b: bool, bv: i32| {
+                if a {
+                    mid + av * k
+                } else if b {
+                    mid + bv * k
+                } else {
+                    mid
+                }
+            };
+            if r {
+                for (yy, sx) in [(cy - k, at(cx, u, 1, d, -1)), (cy + k, at(cx, d, 1, u, -1))] {
+                    self.rect(sx, yy, x + w - sx, k, c);
+                }
+            }
+            if l {
+                for (yy, ex) in [(cy - k, at(cx, u, -1, d, 1)), (cy + k, at(cx, d, -1, u, 1))] {
+                    self.rect(x, yy, ex + k - x, k, c);
+                }
+            }
+            if d {
+                for (xx, sy) in [(cx - k, at(cy, l, 1, r, -1)), (cx + k, at(cy, r, 1, l, -1))] {
+                    self.rect(xx, sy, k, y + h - sy, c);
+                }
+            }
+            if u {
+                for (xx, ey) in [(cx - k, at(cy, l, -1, r, 1)), (cx + k, at(cy, r, -1, l, 1))] {
+                    self.rect(xx, y, k, ey + k - y, c);
+                }
+            }
+        } else if ch >= 0x2800 {
+            const DOTS: [(i32, i32); 8] = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3)];
+            for (bit, (col, row)) in DOTS.into_iter().enumerate() {
+                if (ch - 0x2800) & (1 << bit) != 0 {
+                    self.rect(x + k + col * 3 * k, y + k / 2 + row * 5 * k / 2, 3 * k / 2, 3 * k / 2, c);
+                }
+            }
+        } else {
+            let n = ch as i32;
+            match ch {
+                0x2580 => self.rect(x, y, w, h / 2, c),
+                0x2581..=0x2588 => {
+                    let bh = h * (n - 0x2580) / 8;
+                    self.rect(x, y + h - bh, w, bh, c);
+                }
+                0x2589..=0x258F => self.rect(x, y, w * (0x2590 - n) / 8, h, c),
+                0x2590 => self.rect(x + w / 2, y, w - w / 2, h, c),
+                0x2591..=0x2593 => self.blend_rect(x, y, w, h, c, 64 * (ch - 0x2590)),
+                0x2594 => self.rect(x, y, w, h / 8, c),
+                0x2595 => self.rect(x + w - w / 8 - 1, y, w / 8 + 1, h, c),
+                _ => {
+                    // quadrants: 1 upper left, 2 upper right, 4 lower left, 8 lower right
+                    const Q: [u8; 10] = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14];
+                    let q = Q[(ch - 0x2596) as usize];
+                    for (bit, dx, dy) in [(1, 0, 0), (2, 1, 0), (4, 0, 1), (8, 1, 1)] {
+                        if q & bit != 0 {
+                            self.rect(x + dx * w / 2, y + dy * h / 2, w / 2, h / 2, c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn text_k(&mut self, mut x: i32, y: i32, s: &str, c: u32, k: i32) {
+        for ch in s.chars() {
+            self.glyph(x, y, ch as u32, k, c, false);
+            x += 6 * k;
+        }
+    }
+
+    pub fn text(&mut self, x: i32, y: i32, s: &str, c: u32) {
+        self.text_k(x, y, s, c, S);
+    }
+
+    pub fn text_center(&mut self, r: Rect, s: &str, c: u32, k: i32) {
+        let tw = s.chars().count() as i32 * 6 * k - k;
+        self.text_k(r.x + (r.w - tw) / 2, r.y + (r.h - 7 * k) / 2, s, c, k);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_has_nonempty_glyphs() {
+        for ch in 0x21..=0x7e { // 0x20 (space) is legitimately empty
+            let g = glyph(ch);
+            assert!(g.iter().any(|&r| r != 0), "glyph {} empty", char::from_u32(ch).unwrap());
+        }
+    }
+
+    #[test]
+    fn accented_and_symbols_exist() {
+        for ch in [
+            0x00C9u32, 0x00E9, 0x00F1, 0x00D6, 0x00FC, 0x00DF, 0x00D8, 0x00F8, 0x2500,
+            0x2502, 0x2514, 0x251C, 0x2554, 0x2588, 0x2591, 0x2190, 0x2193, 0x00B0,
+            0x00B1, 0x2264, 0x03C0, 0x23BA,
+        ] {
+            assert!(is_procedural(ch) || glyph(ch) != &TOFU, "missing {ch:#x}");
+        }
+        assert!(glyph(0x4E00) != glyph(b' ' as u32)); // CJK -> tofu
+    }
+
+    #[test]
+    fn widths() {
+        assert_eq!(char_width(b'a' as u32), 1);
+        assert_eq!(char_width(0x4E00), 2);
+        assert_eq!(char_width(0x0301), 0);
+    }
+
+    #[test]
+    fn glyph_masks_match_per_pixel_drawing() {
+        const W: i32 = 24;
+        const H: i32 = 30;
+        for ch in 0x21..0x17F {
+            for (bold, x, y) in [(false, 3, 4), (true, 3, 4), (true, -3, -5), (false, 19, 22)] {
+                let (mut a, mut b) = (vec![0u32; (W * H) as usize], vec![0u32; (W * H) as usize]);
+                Canvas::new(W, H, &mut a).glyph(x, y, ch, S, 7, bold);
+                let mut old = Canvas::new(W, H, &mut b);
+                for dx in 0..=i32::from(bold) {
+                    for (row, &bits) in glyph(ch).iter().enumerate() {
+                        for bit in 0..5 {
+                            if bits & (0x10 >> bit) != 0 {
+                                old.rect(x + dx + bit * S, y + row as i32 * S, S, S, 7);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(a, b, "glyph {ch:#x} bold={bold} at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn simd_blend_matches_scalar() {
+        let dst: Vec<u32> = (0..23u32).map(|i| i.wrapping_mul(0x9E37_79B9) | 0xFF00_0000).collect();
+        for a in [0, 1, 64, 130, 150, 180, 192, 255, 256] {
+            for src in [0xFF00_0000, 0xFFFF_FFFF, SEL, CURSOR, 0xFF12_F007] {
+                let mut row = dst.clone();
+                blend_row(&mut row, src, a);
+                let want: Vec<u32> = dst.iter().map(|&d| mix(d, src, a)).collect();
+                assert_eq!(row, want, "a={a} src={src:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn palette_is_full() {
+        assert_eq!(palette()[1], rgb(222, 86, 86));
+        assert_eq!(palette()[16], rgb(0, 0, 0));
+        assert_eq!(palette()[231], rgb(255, 255, 255));
+        assert_eq!(quantize(255, 255, 255), 231);
+        assert_eq!(quantize(0, 0, 0), 16);
+    }
+}

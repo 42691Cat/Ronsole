@@ -1,0 +1,2385 @@
+//! Ronsole a lightweight Wayland terminal emulator with tabs focused on efficiency
+//! raw libc + wayland-client, shm frame buffers, software-rendered
+//! bitmap font, bounded scrollback, tabs, resizable splits, right-click menu.
+//! Threads: main (Wayland + UI) and one pty poller (see pty.rs).
+
+mod font;
+mod pty;
+mod term;
+
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    fs::File,
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+    io::{self, Read as _, Write as _},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use wayland_client::{
+    backend::WaylandError,
+    delegate_noop, event_created_child,
+    globals::{registry_queue_init, GlobalListContents},
+    protocol::{
+        wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+        wl_callback, wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
+    },
+    Connection, Dispatch, Proxy, QueueHandle, WEnum,
+};
+use wayland_protocols::wp::primary_selection::zv1::client::{
+    zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+    zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1},
+    zwp_primary_selection_offer_v1::{self, ZwpPrimarySelectionOfferV1},
+    zwp_primary_selection_source_v1::{self, ZwpPrimarySelectionSourceV1},
+};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+    zxdg_toplevel_decoration_v1::{Mode, ZxdgToplevelDecorationV1},
+};
+use wayland_protocols::xdg::shell::client::{xdg_surface as xs, xdg_toplevel as xt, xdg_wm_base as wm};
+
+use font::{Canvas, Rect};
+use term::Term;
+
+// ui constants ----------------------------------------------------------
+
+const TAB_H: i32 = 34;
+const GAP: i32 = 4;
+const MAX_EPOLL_EVENTS: usize = 16;
+const DEFAULT_W: i32 = 1600;
+const DEFAULT_H: i32 = 800;
+const BLINK: Duration = Duration::from_millis(530);
+const SYNC_LIMIT: Duration = Duration::from_millis(150);
+
+const MAX_PASTE: usize = 1 << 20; // largest clipboard text accepted from others
+const POOL_STEP: usize = 1 << 20; // frame memory grows in steps of this size
+const TAB_STEP: i32 = 60; // pixels per wheel notch over the tab bar
+
+const TAB_BG: u32 = font::rgb(22, 22, 27);
+const SEP: u32 = font::rgb(38, 38, 46);
+const SURF: u32 = font::rgb(38, 38, 46);
+const ACCENT: u32 = font::rgb(30, 105, 125);
+const CYAN: u32 = font::rgb(85, 255, 255);
+const WHITE: u32 = font::rgb(240, 240, 245);
+const DIM: u32 = font::rgb(190, 190, 200);
+const MUT: u32 = font::rgb(125, 125, 138);
+const GAP_COL: u32 = font::rgb(26, 26, 32);
+
+const BTN_LEFT: u32 = 272;
+const BTN_RIGHT: u32 = 273;
+const BTN_MIDDLE: u32 = 274;
+
+// text formats we offer and accept, best first
+const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
+
+const MENU_ITEMS: [&str; 5] = ["COPY", "PASTE", "SPLIT RIGHT", "SPLIT DOWN", "CLOSE PANE"];
+
+// layout tree -----------------------------------------------------------
+
+enum Node {
+    Leaf(u32),
+    Split { vert: bool, ratio: i32, a: Box<Node>, b: Box<Node> },
+}
+
+impl Node {
+    fn has_leaf(&self, id: u32) -> bool {
+        match self {
+            Node::Leaf(x) => *x == id,
+            Node::Split { a, b, .. } => a.has_leaf(id) || b.has_leaf(id),
+        }
+    }
+
+    fn first_leaf(&self) -> u32 {
+        match self {
+            Node::Leaf(x) => *x,
+            Node::Split { a, .. } => a.first_leaf(),
+        }
+    }
+
+    fn leaf_ids(&self, out: &mut Vec<u32>) {
+        match self {
+            Node::Leaf(x) => out.push(*x),
+            Node::Split { a, b, .. } => {
+                a.leaf_ids(out);
+                b.leaf_ids(out);
+            }
+        }
+    }
+
+    /// Remove a leaf; the sibling subtree is promoted into its place.
+    fn remove(&mut self, id: u32) -> bool {
+        let Node::Split { a, b, .. } = self else { return false };
+        let in_a = matches!(**a, Node::Leaf(x) if x == id) || a.remove(id);
+        if in_a {
+            let b = std::mem::replace(b, Box::new(Node::Leaf(0)));
+            *self = *b;
+            true
+        } else {
+            let in_b = matches!(**b, Node::Leaf(x) if x == id) || b.remove(id);
+            if in_b {
+                let a = std::mem::replace(a, Box::new(Node::Leaf(0)));
+                *self = *a;
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Turn Leaf(id) into a split of id and new_id.
+    fn replace_leaf(&mut self, id: u32, new_id: u32, vert: bool) -> bool {
+        match self {
+            Node::Leaf(x) if *x == id => {
+                *self = Node::Split {
+                    vert,
+                    ratio: 500,
+                    a: Box::new(Node::Leaf(id)),
+                    b: Box::new(Node::Leaf(new_id)),
+                };
+                true
+            }
+            Node::Leaf(_) => false,
+            Node::Split { a, b, .. } => a.replace_leaf(id, new_id, vert) || b.replace_leaf(id, new_id, vert),
+        }
+    }
+
+    fn node_ref(&self, path: &[u8]) -> Option<&Node> {
+        let mut n = self;
+        for &p in path {
+            match n {
+                Node::Split { a, b, .. } => n = if p == 0 { a } else { b },
+                Node::Leaf(_) => return None,
+            }
+        }
+        Some(n)
+    }
+
+    fn node_at(&mut self, path: &[u8]) -> Option<&mut Node> {
+        let mut n = self;
+        for &p in path {
+            match n {
+                Node::Split { a, b, .. } => n = if p == 0 { a } else { b },
+                Node::Leaf(_) => return None,
+            }
+        }
+        Some(n)
+    }
+}
+
+fn layout_node(
+    node: &Node,
+    r: Rect,
+    out: &mut Vec<(u32, Rect)>,
+    hs: &mut Vec<(Rect, bool, Vec<u8>, i32)>,
+    path: &mut Vec<u8>,
+) {
+    match node {
+        Node::Leaf(id) => out.push((*id, r)),
+        Node::Split { vert, ratio, a, b } => {
+            let ratio = (*ratio).clamp(100, 900);
+            if *vert {
+                let ah = (r.h - GAP) * ratio / 1000;
+                hs.push((Rect::new(r.x, r.y + ah, r.w, GAP), true, path.clone(), r.h));
+                path.push(0);
+                layout_node(a, Rect::new(r.x, r.y, r.w, ah), out, hs, path);
+                path.pop();
+                path.push(1);
+                layout_node(b, Rect::new(r.x, r.y + ah + GAP, r.w, (r.h - ah - GAP).max(1)), out, hs, path);
+                path.pop();
+            } else {
+                let aw = (r.w - GAP) * ratio / 1000;
+                hs.push((Rect::new(r.x + aw, r.y, GAP, r.h), false, path.clone(), r.w));
+                path.push(0);
+                layout_node(a, Rect::new(r.x, r.y, aw, r.h), out, hs, path);
+                path.pop();
+                path.push(1);
+                layout_node(b, Rect::new(r.x + aw + GAP, r.y, (r.w - aw - GAP).max(1), r.h), out, hs, path);
+                path.pop();
+            }
+        }
+    }
+}
+
+/// "Some very long name" -> "Some v...g name"
+fn elide_middle(s: &str, max: usize) -> String {
+    let len = s.chars().count();
+    if len <= max {
+        return s.to_string();
+    }
+    let keep = max.saturating_sub(3);
+    let head: String = s.chars().take(keep.div_ceil(2)).collect();
+    let tail: String = s.chars().skip(len - keep / 2).collect();
+    format!("{head}...{tail}")
+}
+
+/// Turn clipboard text into what gets typed into the shell, handed to `sink` in
+/// small chunks so that no second copy of the text is built. Control characters
+/// are removed so pasted text cannot end bracketed paste or send escape codes.
+fn paste_chunks(text: &str, bracketed: bool, mut sink: impl FnMut(&[u8])) {
+    let mut buf = [0u8; 4096];
+    let mut n = 0;
+    if bracketed {
+        sink(b"\x1b[200~");
+    }
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let c = match c {
+            '\r' if chars.peek() == Some(&'\n') => continue, // CRLF: keep the LF
+            '\n' => '\r',
+            '\r' | '\t' => c,
+            _ if c.is_control() => continue,
+            _ => c,
+        };
+        if n + 4 > buf.len() {
+            sink(&buf[..n]);
+            n = 0;
+        }
+        n += c.encode_utf8(&mut buf[n..]).len();
+    }
+    if n > 0 {
+        sink(&buf[..n]);
+    }
+    if bracketed {
+        sink(b"\x1b[201~");
+    }
+}
+
+/// Read what another program puts into the pipe handed to `request` into `out`,
+/// whose allocation is reused from one paste to the next. Text over `MAX_PASTE`
+/// is refused rather than cut, so half a command is never pasted.
+fn receive_into(conn: &Connection, request: impl FnOnce(BorrowedFd<'_>), out: &mut Vec<u8>) -> io::Result<()> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    // only our end is non-blocking; the sender expects a normal pipe
+    unsafe {
+        libc::fcntl(r.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+    }
+    request(w.as_fd());
+    conn.flush().map_err(|e| io::Error::other(e.to_string()))?;
+    drop(w); // so we see EOF once the sender closes its copy
+
+    let mut rf = File::from(r);
+    out.clear();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut chunk = [0u8; 4096];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        let mut pf = [libc::pollfd { fd: rf.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        if unsafe { libc::poll(pf.as_mut_ptr(), 1, 50) } <= 0 {
+            continue;
+        }
+        match rf.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) if out.len() + n > MAX_PASTE => {
+                return Err(io::Error::other("clipboard text is larger than 1 MiB"));
+            }
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Write a selection to the program asking for it, without stalling the UI.
+/// The thread shares the text instead of copying it.
+fn send_text(fd: OwnedFd, text: Arc<String>) {
+    std::thread::spawn(move || {
+        let _ = File::from(fd).write_all(text.as_bytes());
+    });
+}
+
+fn text_mime(offered: &[String]) -> Option<&'static str> {
+    TEXT_MIMES.into_iter().find(|m| offered.iter().any(|x| x == m))
+}
+
+// app -------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Hit {
+    Tab(usize),
+    TabX(usize),
+    NewTab,
+    ScrollTabs(i32),
+}
+
+/// Where the parts of the tab bar are, recomputed by `update_tab_bar`.
+#[derive(Default)]
+struct TabBar {
+    strip: Rect,             // visible part of the scrolling tab list
+    tabs: Vec<Rect>,         // one per tab, may lie outside the strip
+    plus: Rect,
+    arrows: Option<[Rect; 2]>, // only when the tabs do not fit
+    scroll: i32,
+    max_scroll: i32,
+}
+
+fn tab_close_rect(r: Rect) -> Rect {
+    Rect::new(r.x + r.w - 17, r.y + 3, 15, r.h - 6)
+}
+
+/// What a frame buffer (or the screen) currently shows, as fingerprints.
+#[derive(Default)]
+struct Frame {
+    valid: bool,
+    layout: u64,
+    tabs: u64,
+    rows: Vec<u64>, // one per band of every visible pane, in layout order
+}
+
+/// Store `key` in slot `i`; true if that changes what was there.
+fn update_key(keys: &mut Vec<u64>, i: usize, key: u64) -> bool {
+    match keys.get_mut(i) {
+        Some(k) if *k == key => false,
+        Some(k) => {
+            *k = key;
+            true
+        }
+        None => {
+            keys.resize(i, 0);
+            keys.push(key);
+            true
+        }
+    }
+}
+
+struct Drag {
+    path: Vec<u8>,
+    vert: bool,
+    start: i32,
+    start_ratio: i32,
+    plen: i32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Mods {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    caps: bool,
+}
+
+struct Pane {
+    term: Arc<Mutex<term::Term>>,
+    pty: pty::Pty,
+    used: bool, // the user has typed into it, so it cannot be handed out again
+}
+
+struct Tab {
+    root: Node,
+    focus: u32,
+}
+
+/// One shared-memory frame buffer. The memory is allocated once, grows only if
+/// the window outgrows it, and is reused for every frame and every resize. It is
+/// only drawn into while the compositor is not reading it.
+struct Buf {
+    fd: OwnedFd,
+    pool: wl_shm_pool::WlShmPool,
+    wl: Option<wl_buffer::WlBuffer>, // view of the pool at the current size
+    ptr: *mut u32,
+    cap: usize, // bytes mapped
+    w: i32,
+    h: i32,
+    busy: bool,
+    frame: Frame,
+}
+
+impl Buf {
+    fn new(shm: &wl_shm::WlShm, qh: &QueueHandle<App>, size: usize) -> io::Result<Buf> {
+        let cap = size.next_multiple_of(POOL_STEP);
+        unsafe {
+            let fd = libc::memfd_create(c"rterm".as_ptr(), libc::MFD_CLOEXEC);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let fd = OwnedFd::from_raw_fd(fd);
+            if libc::ftruncate(fd.as_raw_fd(), cap as libc::off_t) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                cap,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            );
+            if p == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            let pool = shm.create_pool(fd.as_fd(), cap as i32, qh, ());
+            Ok(Buf { fd, pool, wl: None, ptr: p.cast(), cap, w: 0, h: 0, busy: false, frame: Frame::default() })
+        }
+    }
+
+    /// Make the (idle) buffer `w` x `h`, growing its memory only when needed.
+    fn fit(&mut self, qh: &QueueHandle<App>, w: i32, h: i32) -> io::Result<()> {
+        if self.wl.is_some() && (self.w, self.h) == (w, h) {
+            return Ok(());
+        }
+        let size = w as usize * h as usize * 4;
+        if size > self.cap {
+            let cap = size.next_multiple_of(POOL_STEP);
+            unsafe {
+                if libc::ftruncate(self.fd.as_raw_fd(), cap as libc::off_t) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let p = libc::mremap(self.ptr.cast(), self.cap, cap, libc::MREMAP_MAYMOVE);
+                if p == libc::MAP_FAILED {
+                    return Err(io::Error::last_os_error());
+                }
+                self.ptr = p.cast();
+            }
+            self.cap = cap;
+            self.pool.resize(cap as i32);
+        }
+        if let Some(old) = self.wl.take() {
+            old.destroy();
+        }
+        self.wl = Some(self.pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, qh, ()));
+        (self.w, self.h) = (w, h);
+        self.frame.valid = false;
+        Ok(())
+    }
+}
+
+impl Drop for Buf {
+    fn drop(&mut self) {
+        if let Some(wl) = &self.wl {
+            wl.destroy();
+        }
+        self.pool.destroy();
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.cap);
+        }
+    }
+}
+
+struct App {
+    conn: Connection,
+    qh: QueueHandle<Self>,
+    surface: wl_surface::WlSurface,
+    shm: wl_shm::WlShm,
+    bufs: Vec<Buf>,
+    shown: Frame, // the last frame committed, for damage
+    frame_pending: bool,
+    sync_since: Option<Instant>,
+    focused: bool,
+    blink_on: bool,
+    blink_at: Instant,
+    w: i32,
+    h: i32,
+    configured: bool,
+    pending: Option<(i32, i32)>,
+
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    // system clipboard (copy / paste)
+    data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    data_dev: Option<wl_data_device::WlDataDevice>,
+    clip_source: Option<wl_data_source::WlDataSource>,
+    clip_offer: Option<(wl_data_offer::WlDataOffer, Vec<String>)>,
+    clip_pending: Option<(wl_data_offer::WlDataOffer, Vec<String>)>,
+    clip_text: Arc<String>,
+    paste_buf: Vec<u8>, // reused for incoming clipboard data
+    // primary selection (mouse select / middle click)
+    prim_manager: Option<ZwpPrimarySelectionDeviceManagerV1>,
+    prim_dev: Option<ZwpPrimarySelectionDeviceV1>,
+    prim_source: Option<ZwpPrimarySelectionSourceV1>,
+    prim_offer: Option<(ZwpPrimarySelectionOfferV1, Vec<String>)>,
+    pending_offer: Option<(ZwpPrimarySelectionOfferV1, Vec<String>)>,
+
+    shared: Option<Arc<pty::Shared>>,
+    panes: HashMap<u32, Pane>,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: u32,
+
+    mods: Mods,
+    pressed: HashSet<u16>,
+    repeat: Option<u16>,
+    rep_rate: u32,
+    rep_delay: u32,
+    timer_fd: RawFd,
+    poller_wake: RawFd,
+
+    ppx: i32,
+    ppy: i32,
+    btn1: bool,
+    axis_acc: f64,
+    axis_px: f64,
+    axis_120: i32,
+    acc_120: i32,
+    mouse_held: Option<(u32, u8)>,
+    mouse_cell: (usize, usize),
+    spare: Option<u32>,
+    drag: Option<Drag>,
+    sel_pane: Option<u32>,
+    last_click: Option<(Instant, u32)>,
+    menu: Option<(i32, i32)>,
+    serial: u32, // latest input serial, required to set a selection
+    primary_text: Arc<String>,
+    click_only: bool, // button went down and the mouse has not left that cell
+
+    layout: Vec<(u32, Rect)>,
+    handles: Vec<(Rect, bool, Vec<u8>, i32)>,
+    tab_bar: TabBar,
+    follow_tab: bool, // keep the active tab visible until the user scrolls away
+    dirty: bool,
+    quit: bool,
+}
+
+impl App {
+    fn tab_title(&self, i: usize) -> String {
+        self.tabs
+            .get(i)
+            .and_then(|t| self.panes.get(&t.focus))
+            .and_then(|p| p.term.lock().ok())
+            .and_then(|t| t.title.clone())
+            .unwrap_or_else(|| "fish".into())
+    }
+
+    fn focused_pane(&self) -> Option<&Pane> {
+        self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focus))
+    }
+
+    // panes / tabs ------------------------------------------------------
+
+    fn spawn_pane(&mut self, cols: usize, rows: usize) -> io::Result<u32> {
+        let term = Arc::new(Mutex::new(term::Term::new(cols, rows)));
+        let p = pty::spawn(cols, rows)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        if let Some(sh) = &self.shared {
+            sh.terms.lock().unwrap().insert(id, term.clone());
+            sh.set.lock().unwrap().push((id, p.fd));
+            pty::notify(self.poller_wake);
+        }
+        self.panes.insert(id, Pane { term, pty: p, used: false });
+        Ok(id)
+    }
+
+    /// An untouched shell kept from a closed pane, or a fresh one.
+    fn take_pane(&mut self, cols: usize, rows: usize) -> io::Result<u32> {
+        match self.spare.take() {
+            Some(id) if self.panes.contains_key(&id) => Ok(id),
+            _ => self.spawn_pane(cols, rows),
+        }
+    }
+
+    /// Close a pane, keeping at most one never-used shell for the next tab.
+    fn retire_pane(&mut self, id: u32) {
+        let reusable = self.panes.get(&id).is_some_and(|p| !p.used);
+        if reusable && self.spare.is_none() {
+            self.spare = Some(id);
+        } else {
+            self.remove_pane(id);
+        }
+    }
+
+    fn new_tab(&mut self) {
+        let area = Rect::new(0, TAB_H + 1, self.w, (self.h - TAB_H - 1).max(1));
+        let cols = (area.w / font::CELL_W).max(2) as usize;
+        let rows = (area.h / font::CELL_H).max(1) as usize;
+        match self.take_pane(cols, rows) {
+            Ok(id) => {
+                self.tabs.push(Tab { root: Node::Leaf(id), focus: id });
+                self.active = self.tabs.len() - 1;
+                self.follow_tab = true;
+                self.relayout();
+                self.dirty = true;
+            }
+            Err(e) => eprintln!("[rterm] failed to start shell: {e}"),
+        }
+    }
+
+    fn remove_pane(&mut self, id: u32) {
+        self.panes.remove(&id); // Pty::drop -> SIGHUP + fd close
+        if let Some(sh) = &self.shared {
+            sh.terms.lock().unwrap().remove(&id);
+            sh.set.lock().unwrap().retain(|(i, _)| *i != id);
+            pty::notify(self.poller_wake);
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+
+    fn close_tab(&mut self, ti: usize) {
+        let Some(tab) = self.tabs.get(ti) else { return };
+        let mut ids = Vec::new();
+        tab.root.leaf_ids(&mut ids);
+        for id in ids {
+            self.retire_pane(id);
+        }
+        self.tabs.remove(ti);
+        if self.tabs.is_empty() {
+            self.quit = true;
+            return;
+        }
+        if ti < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        self.follow_tab = true;
+        self.relayout();
+        self.dirty = true;
+    }
+
+    fn close_pane(&mut self, id: u32) {
+        let Some(ti) = self.tabs.iter().position(|t| t.root.has_leaf(id)) else { return };
+        if matches!(self.tabs[ti].root, Node::Leaf(_)) {
+            self.close_tab(ti);
+            return;
+        }
+        self.tabs[ti].root.remove(id);
+        if self.tabs[ti].focus == id {
+            self.tabs[ti].focus = self.tabs[ti].root.first_leaf();
+        }
+        self.retire_pane(id);
+        if ti == self.active {
+            self.relayout();
+        }
+        self.dirty = true;
+    }
+
+    /// vert = true: new pane below; vert = false: new pane to the right.
+    fn split(&mut self, vert: bool) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let fid = tab.focus;
+        let Some((_, r)) = self.layout.iter().find(|(i, _)| *i == fid).copied() else { return };
+        let cols = (r.w / font::CELL_W).max(2) as usize;
+        let rows = ((r.h / font::CELL_H) / 2).max(1) as usize;
+        let Ok(nid) = self.take_pane(cols, rows) else { return };
+        let tab = &mut self.tabs[self.active];
+        tab.root.replace_leaf(fid, nid, vert);
+        tab.focus = fid;
+        self.relayout();
+        self.dirty = true;
+    }
+
+    // geometry ----------------------------------------------------------
+
+    fn compute_layout(&mut self) {
+        self.layout.clear();
+        self.handles.clear();
+        if let Some(tab) = self.tabs.get(self.active) {
+            let area = Rect::new(0, TAB_H + 1, self.w, (self.h - TAB_H - 1).max(1));
+            layout_node(&tab.root, area, &mut self.layout, &mut self.handles, &mut Vec::new());
+        }
+    }
+
+    /// Recompute layout and resize every pane of the active tab.
+    fn relayout(&mut self) {
+        self.compute_layout();
+        for &(id, r) in &self.layout {
+            let cols = (r.w / font::CELL_W).max(2) as usize;
+            let rows = (r.h / font::CELL_H).max(1) as usize;
+            if let Some(p) = self.panes.get(&id) {
+                let need = {
+                    let mut t = p.term.lock().unwrap();
+                    if t.cols != cols || t.rows != rows {
+                        t.resize(cols, rows);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if need {
+                    pty::resize(p.pty.fd, cols, rows);
+                }
+            }
+        }
+    }
+
+    fn apply_size(&mut self, nw: i32, nh: i32) {
+        if nw < 1 || nh < 1 {
+            return;
+        }
+        (self.w, self.h) = (nw, nh);
+        self.follow_tab = true;
+        self.relayout();
+        self.shown.valid = false; // a configure must be answered with a commit
+        self.frame_pending = false;
+        self.dirty = true;
+    }
+
+    /// Index of an idle buffer, sized for the window. There are at most two and
+    /// they live as long as the window.
+    fn free_buffer(&mut self) -> Option<usize> {
+        let i = match self.bufs.iter().position(|b| !b.busy) {
+            Some(i) => i,
+            None if self.bufs.len() < 2 => {
+                let size = self.w as usize * self.h as usize * 4;
+                match Buf::new(&self.shm, &self.qh, size) {
+                    Ok(b) => self.bufs.push(b),
+                    Err(e) => {
+                        eprintln!("[rterm] frame buffer allocation failed: {e}");
+                        return None;
+                    }
+                }
+                self.bufs.len() - 1
+            }
+            None => return None,
+        };
+        match self.bufs[i].fit(&self.qh, self.w, self.h) {
+            Ok(()) => Some(i),
+            Err(e) => {
+                eprintln!("[rterm] frame buffer resize failed: {e}");
+                None
+            }
+        }
+    }
+
+    /// True while a visible program is in the middle of a synchronized update.
+    fn sync_hold(&mut self) -> bool {
+        let syncing = self.layout.iter().any(|(id, _)| {
+            self.panes.get(id).is_some_and(|p| p.term.lock().is_ok_and(|t| t.synchronized()))
+        });
+        if !syncing {
+            self.sync_since = None;
+            return false;
+        }
+        self.sync_since.get_or_insert_with(Instant::now).elapsed() < SYNC_LIMIT
+    }
+
+    // drawing -----------------------------------------------------------
+
+    /// Fingerprint of everything outside the panes' text and the tab bar.
+    fn layout_key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        let rect = |r: &Rect| (r.x, r.y, r.w, r.h);
+        (self.w, self.h).hash(&mut h);
+        self.tabs.get(self.active).map(|t| t.focus).hash(&mut h);
+        for (id, r) in &self.layout {
+            (id, rect(r)).hash(&mut h);
+        }
+        for (r, ..) in &self.handles {
+            rect(r).hash(&mut h);
+        }
+        self.menu.is_some().hash(&mut h);
+        h.finish()
+    }
+
+    /// Render the parts that changed and submit a frame. False means "not now,
+    /// try again later".
+    fn draw(&mut self) -> bool {
+        if !self.configured || self.frame_pending {
+            return false;
+        }
+        if self.sync_hold() {
+            return false;
+        }
+        let Some(bi) = self.free_buffer() else { return false };
+        let (w, h) = (self.w, self.h);
+        let tab_key = self.update_tab_bar();
+        let layout_key = self.layout_key();
+        // `have`: what this buffer holds. `shown`: what is on screen. With two
+        // buffers these differ, so they are tracked separately.
+        let mut have = std::mem::take(&mut self.bufs[bi].frame);
+        let mut shown = std::mem::take(&mut self.shown);
+        // the menu floats over the panes: while it is open, redraw everything
+        let menu = self.menu.is_some();
+        let full = menu || !have.valid || have.layout != layout_key;
+        let full_damage = menu || !shown.valid || shown.layout != layout_key;
+        let mut damaged = full_damage;
+
+        let px = unsafe { std::slice::from_raw_parts_mut(self.bufs[bi].ptr, (w * h) as usize) };
+        let mut c = Canvas::new(w, h, px);
+
+        if full {
+            c.rect(0, 0, w, h, font::BG_TERM);
+        }
+        if full || have.tabs != tab_key {
+            self.draw_tab_bar(&mut c);
+        }
+        if full_damage {
+            self.surface.damage(0, 0, w, h);
+        } else if shown.tabs != tab_key {
+            self.surface.damage(0, 0, w, TAB_H + 1);
+            damaged = true;
+        }
+
+        let focus = self.tabs.get(self.active).map(|t| t.focus);
+        let mut slot = 0;
+        for &(id, r) in &self.layout {
+            // one lock for both the key and the pixels, so they always agree
+            let Some(Ok(t)) = self.panes.get(&id).map(|p| p.term.lock()) else { continue };
+            let cursor_here = Some(id) == focus && self.focused;
+            c.set_clip(Some(r));
+            for vr in 0..Term::bands(r, font::S) {
+                let band = t.band(vr, r, font::S, cursor_here, self.blink_on);
+                let key = band.key();
+                if update_key(&mut have.rows, slot, key) || full {
+                    band.draw(&mut c);
+                }
+                if update_key(&mut shown.rows, slot, key) && !full_damage {
+                    let b = band.rect();
+                    self.surface.damage(b.x, b.y, b.w, b.h);
+                    damaged = true;
+                }
+                slot += 1;
+            }
+            if Some(id) == focus && r.w > 1 {
+                c.rect(r.x, r.y, r.w, 1, ACCENT);
+            }
+            c.set_clip(None);
+        }
+        if full {
+            for (r, ..) in &self.handles {
+                c.rect(r.x, r.y, r.w, r.h, GAP_COL);
+            }
+        }
+        if menu {
+            self.draw_menu(&mut c);
+        }
+
+        (have.valid, have.layout, have.tabs) = (true, layout_key, tab_key);
+        (shown.valid, shown.layout, shown.tabs) = (true, layout_key, tab_key);
+        self.bufs[bi].frame = have;
+        self.shown = shown;
+
+        if damaged {
+            self.bufs[bi].busy = true;
+            self.surface.attach(self.bufs[bi].wl.as_ref(), 0, 0);
+            self.surface.frame(&self.qh, ());
+            self.surface.commit();
+            self.frame_pending = true;
+        }
+        true
+    }
+
+    // timers ------------------------------------------------------------
+
+    fn timeout_ms(&self) -> i32 {
+        let now = Instant::now();
+        let blink = self.focused.then_some(self.blink_at);
+        let sync = self.sync_since.map(|t| t + SYNC_LIMIT).filter(|&t| t > now);
+        [blink, sync]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(-1, |t| t.saturating_duration_since(now).as_millis() as i32 + 1)
+    }
+
+    fn on_timers(&mut self) {
+        let now = Instant::now();
+        if self.focused && now >= self.blink_at {
+            self.blink_on = !self.blink_on;
+            self.blink_at = now + BLINK;
+            self.dirty = true;
+        }
+    }
+
+    fn reset_blink(&mut self) {
+        self.blink_on = true;
+        self.blink_at = Instant::now() + BLINK;
+    }
+
+    // tab bar -----------------------------------------------------------
+
+    fn tab_width(&self, title_chars: usize) -> i32 {
+        let close = if self.tabs.len() > 1 { 18 } else { 0 };
+        (24 + title_chars.min(100) as i32 * 6 * font::S + close).clamp(64, 240)
+    }
+
+    /// Lay out the tab bar and return a fingerprint of how it looks.
+    fn update_tab_bar(&mut self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        let mut rects = std::mem::take(&mut self.tab_bar.tabs);
+        rects.clear();
+        let mut x = 0; // position in the unscrolled list
+        for tab in &self.tabs {
+            let term = self.panes.get(&tab.focus).and_then(|p| p.term.lock().ok());
+            let title = term.as_ref().and_then(|t| t.title.as_deref()).unwrap_or("fish");
+            title.hash(&mut hasher);
+            let tw = self.tab_width(title.chars().count());
+            rects.push(Rect::new(x, 5, tw, TAB_H - 10));
+            x += tw + 4;
+        }
+        let total = x;
+
+        let fits = 8 + total + 2 + 26 + 8 <= self.w;
+        let strip = if fits {
+            Rect::new(8, 0, total, TAB_H)
+        } else {
+            Rect::new(30, 0, (self.w - 90).max(1), TAB_H) // room for < > +
+        };
+        let plus_x = if fits { 8 + total + 2 } else { self.w - 30 };
+
+        let bar = &mut self.tab_bar;
+        bar.strip = strip;
+        bar.plus = Rect::new(plus_x, 5, 26, TAB_H - 10);
+        bar.arrows = (!fits).then(|| {
+            [Rect::new(4, 5, 22, TAB_H - 10), Rect::new(self.w - 56, 5, 22, TAB_H - 10)]
+        });
+        bar.max_scroll = (total - 4 - strip.w).max(0);
+        if self.follow_tab {
+            if let Some(r) = rects.get(self.active) {
+                // the left edge wins if the tab is wider than the strip
+                bar.scroll = bar.scroll.max(r.x + r.w - strip.w).min(r.x);
+            }
+        }
+        bar.scroll = bar.scroll.clamp(0, bar.max_scroll);
+        for r in &mut rects {
+            r.x += strip.x - bar.scroll;
+        }
+        bar.tabs = rects;
+
+        (self.w, self.active, bar.scroll, bar.max_scroll, self.tabs.len()).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn tab_hit(&self, x: i32, y: i32) -> Option<Hit> {
+        let bar = &self.tab_bar;
+        if bar.plus.hit(x, y) {
+            return Some(Hit::NewTab);
+        }
+        if let Some([left, right]) = bar.arrows {
+            if left.hit(x, y) {
+                return Some(Hit::ScrollTabs(-TAB_STEP * 2));
+            }
+            if right.hit(x, y) {
+                return Some(Hit::ScrollTabs(TAB_STEP * 2));
+            }
+        }
+        if !bar.strip.hit(x, y) {
+            return None;
+        }
+        let i = bar.tabs.iter().position(|r| r.hit(x, y))?;
+        if self.tabs.len() > 1 && tab_close_rect(bar.tabs[i]).hit(x, y) {
+            Some(Hit::TabX(i))
+        } else {
+            Some(Hit::Tab(i))
+        }
+    }
+
+    fn scroll_tabs(&mut self, pixels: i32) {
+        self.update_tab_bar();
+        self.follow_tab = false;
+        self.tab_bar.scroll = (self.tab_bar.scroll + pixels).clamp(0, self.tab_bar.max_scroll);
+        self.dirty = true;
+    }
+
+    fn draw_tab_bar(&self, c: &mut Canvas) {
+        c.rect(0, 0, self.w, TAB_H, TAB_BG);
+        c.rect(0, TAB_H, self.w, 1, SEP);
+        let bar = &self.tab_bar;
+        let ty = |r: Rect| r.y + (r.h - 7 * font::S) / 2;
+
+        c.set_clip(Some(bar.strip));
+        for (i, &r) in bar.tabs.iter().enumerate() {
+            if r.x + r.w <= bar.strip.x || r.x >= bar.strip.x + bar.strip.w {
+                continue; // scrolled out of view
+            }
+            let active = i == self.active;
+            // room left for text after the padding and the close button
+            let room = r.w - 10 - if self.tabs.len() > 1 { 20 } else { 10 };
+            let title = elide_middle(&self.tab_title(i), (room / (6 * font::S)) as usize);
+            c.round_rect(r, 6, if active { ACCENT } else { SURF });
+            c.text(r.x + 10, ty(r), &title, if active { WHITE } else { DIM });
+            if self.tabs.len() > 1 {
+                let xr = tab_close_rect(r);
+                c.text(xr.x + 2, ty(xr), "X", if active { WHITE } else { MUT });
+            }
+        }
+        c.set_clip(None);
+
+        if let Some([left, right]) = bar.arrows {
+            for (r, label, on) in [(left, "<", bar.scroll > 0), (right, ">", bar.scroll < bar.max_scroll)] {
+                c.round_rect(r, 6, SURF);
+                c.text_center(r, label, if on { WHITE } else { MUT }, font::S);
+            }
+        }
+        c.round_rect(bar.plus, 6, SURF);
+        c.text_center(bar.plus, "+", WHITE, font::S);
+    }
+
+    // menu --------------------------------------------------------------
+
+    fn menu_rect(&self) -> Option<Rect> {
+        let (mx, my) = self.menu?;
+        let (iw, mh) = (180i32, MENU_ITEMS.len() as i32 * 22 + 8);
+        Some(Rect::new(mx.min(self.w - iw - 2).max(0), my.min(self.h - mh - 2).max(0), iw, mh))
+    }
+
+    fn menu_item_rect(m: Rect, i: usize) -> Rect {
+        Rect::new(m.x + 2, m.y + 4 + i as i32 * 22, m.w - 4, 22)
+    }
+
+    fn menu_item_at(&self, x: i32, y: i32) -> Option<usize> {
+        let m = self.menu_rect()?;
+        (0..MENU_ITEMS.len()).find(|&i| Self::menu_item_rect(m, i).hit(x, y))
+    }
+
+    fn draw_menu(&self, c: &mut Canvas) {
+        let Some(m) = self.menu_rect() else { return };
+        c.round_rect(Rect::new(m.x - 1, m.y - 1, m.w + 2, m.h + 2), 6, CYAN);
+        c.round_rect(m, 5, SURF);
+        for (i, item) in MENU_ITEMS.iter().enumerate() {
+            let r = Self::menu_item_rect(m, i);
+            let hov = r.hit(self.ppx, self.ppy);
+            if hov {
+                c.round_rect(Rect::new(r.x, r.y + 1, r.w, r.h - 2), 4, ACCENT);
+            }
+            c.text(r.x + 10, r.y + (r.h - 7 * font::S) / 2, item, if hov { WHITE } else { DIM });
+        }
+    }
+
+    // pointer -----------------------------------------------------------
+
+    fn pane_at(&self, x: i32, y: i32) -> Option<u32> {
+        self.layout.iter().find(|(_, r)| r.hit(x, y)).map(|(id, _)| *id)
+    }
+
+    fn sel_row_at(&self, x: i32, y: i32, pane: Rect, t: &term::Term) -> (usize, usize) {
+        let col = (((x - pane.x) / font::CELL_W).max(0)) as usize;
+        let vis = (((y - pane.y) / font::CELL_H).max(0)) as usize;
+        (col, t.abs_row(vis))
+    }
+
+    fn on_left_down(&mut self, x: i32, y: i32) {
+        if self.menu.is_some() {
+            match self.menu_item_at(x, y) {
+                Some(i) => self.menu_action(i),
+                None => self.menu = None,
+            }
+            self.dirty = true;
+            return;
+        }
+        self.update_tab_bar();
+        match self.tab_hit(x, y) {
+            Some(Hit::Tab(i)) => {
+                self.active = i.min(self.tabs.len().saturating_sub(1));
+                self.follow_tab = true;
+                self.relayout();
+            }
+            Some(Hit::TabX(i)) => self.close_tab(i),
+            Some(Hit::NewTab) => self.new_tab(),
+            Some(Hit::ScrollTabs(dx)) => self.scroll_tabs(dx),
+            None => {
+                if let Some(id) = self.pane_at(x, y) {
+                    if let Some(tab) = self.tabs.get_mut(self.active) {
+                        tab.focus = id;
+                    }
+                    self.start_selection(id, x, y);
+                } else if let Some((_, vert, path, plen)) =
+                    self.handles.iter().find(|(r, _, _, _)| r.hit(x, y)).cloned()
+                {
+                    let start = if vert { y } else { x };
+                    let start_ratio = self
+                        .tabs
+                        .get(self.active)
+                        .and_then(|t| t.root.node_ref(&path))
+                        .and_then(|n| match n {
+                            Node::Split { ratio, .. } => Some(*ratio),
+                            _ => None,
+                        })
+                        .unwrap_or(500);
+                    self.drag = Some(Drag { path, vert, start, start_ratio, plen });
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn start_selection(&mut self, id: u32, x: i32, y: i32) {
+        let Some((_, pane_rect)) = self.layout.iter().find(|(i, _)| *i == id).copied() else { return };
+        let Some(p) = self.panes.get(&id) else { return };
+        let now = Instant::now();
+        let dbl = self
+            .last_click
+            .is_some_and(|(t, pid)| pid == id && now.duration_since(t) < Duration::from_millis(350));
+        self.last_click = Some((now, id));
+        let mut t = p.term.lock().unwrap();
+        let (col, row) = self.sel_row_at(x, y, pane_rect, &t);
+        if dbl {
+            t.sel_word(col, row);
+        } else {
+            t.sel_begin(col, row);
+        }
+        self.click_only = !dbl;
+        self.sel_pane = Some(id);
+    }
+
+    fn on_left_up(&mut self) {
+        if self.drag.take().is_some() {
+            self.relayout(); // the panes' terminals follow the new split
+            self.dirty = true;
+            return;
+        }
+        if let Some(id) = self.sel_pane.take() {
+            if let Some(p) = self.panes.get(&id) {
+                let text = p.term.lock().ok().and_then(|mut t| {
+                    // a plain click selects nothing
+                    if self.click_only {
+                        t.sel_clear();
+                    }
+                    t.sel_text()
+                });
+                if let Some(s) = text {
+                    self.set_primary(s);
+                }
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn on_motion(&mut self, x: i32, y: i32) {
+        self.ppx = x;
+        self.ppy = y;
+        if self.drag.is_none() && self.sel_pane.is_none() {
+            self.forward_motion();
+        }
+        if let Some(d) = &mut self.drag {
+            let pos = if d.vert { y } else { x };
+            let delta = pos - d.start;
+            let ratio = (d.start_ratio + delta * 1000 / d.plen.max(1)).clamp(80, 920);
+            if let Some(node) = self.tabs.get_mut(self.active).and_then(|t| t.root.node_at(&d.path)) {
+                if let Node::Split { ratio: r, .. } = node {
+                    *r = ratio;
+                }
+            }
+            self.compute_layout(); // preview; the terminals follow on release
+            self.dirty = true;
+            return;
+        }
+        if self.btn1 {
+            if let Some(id) = self.sel_pane {
+                if let (Some((_, pr)), Some(p)) = (
+                    self.layout.iter().find(|(i, _)| *i == id).copied(),
+                    self.panes.get(&id),
+                ) {
+                    let mut t = p.term.lock().unwrap();
+                    let (col, row) = self.sel_row_at(x, y, pr, &t);
+                    if t.sel.is_some_and(|(a, _)| a != (col, row)) {
+                        self.click_only = false;
+                    }
+                    t.sel_extend(col, row);
+                    self.dirty = true;
+                }
+            }
+        } else if self.menu.is_some() {
+            self.dirty = true; // hover highlight
+        }
+    }
+
+    fn cell_in(&self, id: u32, x: i32, y: i32) -> Option<(usize, usize)> {
+        let (_, r) = self.layout.iter().find(|(i, _)| *i == id)?;
+        let col = ((x - r.x) / font::CELL_W).clamp(0, (r.w / font::CELL_W - 1).max(0));
+        let row = ((y - r.y) / font::CELL_H).clamp(0, (r.h / font::CELL_H - 1).max(0));
+        Some((col as usize, row as usize))
+    }
+
+    fn mouse_mode(&self, id: u32) -> u8 {
+        self.panes.get(&id).and_then(|p| p.term.lock().ok()).map_or(0, |t| t.mouse_mode())
+    }
+
+    fn send_mouse(&mut self, id: u32, button: u8, release: bool) {
+        let Some((col, row)) = self.cell_in(id, self.ppx, self.ppy) else { return };
+        let mods = 8 * u8::from(self.mods.alt) + 16 * u8::from(self.mods.ctrl);
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        let Ok(t) = p.term.lock() else { return };
+        let report = t.mouse_report(button + mods, col, row, release);
+        drop(t);
+        p.used = true;
+        pty::write_all(p.pty.fd, &report);
+        self.mouse_cell = (col, row);
+    }
+
+    /// Pass a button event to a program that asked for the mouse (shift bypasses).
+    fn forward_button(&mut self, button: u8, pressed: bool) -> bool {
+        if !pressed {
+            let Some((id, held)) = self.mouse_held else { return false };
+            if held != button {
+                return false;
+            }
+            self.mouse_held = None;
+            self.send_mouse(id, button, true);
+            return true;
+        }
+        if self.menu.is_some() || self.mods.shift {
+            return false;
+        }
+        let Some(id) = self.pane_at(self.ppx, self.ppy) else { return false };
+        if self.mouse_mode(id) == 0 {
+            return false;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.focus = id;
+        }
+        self.mouse_held = Some((id, button));
+        self.send_mouse(id, button, false);
+        self.dirty = true;
+        true
+    }
+
+    fn forward_motion(&mut self) {
+        let target = match self.mouse_held {
+            Some((id, b)) if self.mouse_mode(id) >= 2 => Some((id, 32 + b)),
+            Some(_) => None,
+            None if self.menu.is_none() && !self.mods.shift => self
+                .pane_at(self.ppx, self.ppy)
+                .filter(|&id| self.mouse_mode(id) == 3)
+                .map(|id| (id, 35)),
+            None => None,
+        };
+        let Some((id, button)) = target else { return };
+        if self.cell_in(id, self.ppx, self.ppy) != Some(self.mouse_cell) {
+            self.send_mouse(id, button, false);
+        }
+    }
+
+    /// Apply the scroll events of one pointer frame exactly once.
+    fn flush_scroll(&mut self) {
+        let px = std::mem::take(&mut self.axis_px);
+        let v120 = std::mem::take(&mut self.axis_120);
+        let notches = if v120 != 0 {
+            self.acc_120 += v120;
+            let n = self.acc_120 / 120;
+            self.acc_120 -= n * 120;
+            n
+        } else {
+            self.axis_acc += px;
+            let n = (self.axis_acc / 10.0) as i32;
+            self.axis_acc -= n as f64 * 10.0;
+            n
+        };
+        self.wheel(notches);
+    }
+
+    /// Positive notches scroll down, towards the newest output.
+    fn wheel(&mut self, notches: i32) {
+        if notches == 0 {
+            return;
+        }
+        if self.ppy <= TAB_H {
+            self.scroll_tabs(notches * TAB_STEP);
+            return;
+        }
+        let id = self
+            .pane_at(self.ppx, self.ppy)
+            .or_else(|| self.tabs.get(self.active).map(|t| t.focus));
+        let Some(id) = id else { return };
+        if self.mouse_mode(id) != 0 && !self.mods.shift {
+            for _ in 0..notches.unsigned_abs() {
+                self.send_mouse(id, if notches > 0 { 65 } else { 64 }, false);
+            }
+            return;
+        }
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        let Ok(mut t) = p.term.lock() else { return };
+        if t.alt() {
+            let seq: &[u8] = match (notches > 0, t.app_cursor()) {
+                (true, false) => b"\x1b[B",
+                (true, true) => b"\x1bOB",
+                (false, false) => b"\x1b[A",
+                (false, true) => b"\x1bOA",
+            };
+            drop(t);
+            p.used = true;
+            pty::write_all(p.pty.fd, &seq.repeat(3 * notches.unsigned_abs() as usize));
+        } else {
+            t.scroll(-3 * notches);
+        }
+        self.dirty = true;
+    }
+
+    // clipboard ---------------------------------------------------------
+
+    fn set_clipboard(&mut self, text: String) {
+        self.clip_text = Arc::new(text);
+        let (Some(mgr), Some(dev)) = (&self.data_manager, &self.data_dev) else { return };
+        let src = mgr.create_data_source(&self.qh, ());
+        for mime in TEXT_MIMES {
+            src.offer(mime.into());
+        }
+        dev.set_selection(Some(&src), self.serial);
+        if let Some(old) = self.clip_source.replace(src) {
+            old.destroy();
+        }
+    }
+
+    fn set_primary(&mut self, text: String) {
+        self.primary_text = Arc::new(text);
+        let (Some(mgr), Some(dev)) = (&self.prim_manager, &self.prim_dev) else { return };
+        let src = mgr.create_source(&self.qh, ());
+        for mime in TEXT_MIMES {
+            src.offer(mime.into());
+        }
+        dev.set_selection(Some(&src), self.serial);
+        if let Some(old) = self.prim_source.replace(src) {
+            old.destroy();
+        }
+    }
+
+    fn copy_selection(&mut self) -> bool {
+        let Some(p) = self.focused_pane() else { return false };
+        let text = p.term.lock().ok().and_then(|t| t.sel_text());
+        match text {
+            Some(s) if !s.is_empty() => {
+                self.set_clipboard(s);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Read another program's clipboard (or primary selection) into `out`.
+    fn fetch_selection(&self, primary: bool, out: &mut Vec<u8>) -> bool {
+        let read = if primary {
+            let Some((off, mimes)) = self.prim_offer.as_ref() else { return false };
+            let Some(mime) = text_mime(mimes) else { return false };
+            receive_into(&self.conn, |fd| off.receive(mime.into(), fd), out)
+        } else {
+            let Some((off, mimes)) = self.clip_offer.as_ref() else { return false };
+            let Some(mime) = text_mime(mimes) else { return false };
+            receive_into(&self.conn, |fd| off.receive(mime.into(), fd), out)
+        };
+        read.map_err(|e| eprintln!("[rterm] paste failed: {e}")).is_ok()
+    }
+
+    fn paste(&mut self, primary: bool) {
+        // When we own the selection, use our copy: asking the compositor would
+        // wait on an event that this same thread has to answer.
+        let ours = if primary {
+            self.prim_source.is_some() || self.prim_dev.is_none()
+        } else {
+            self.clip_source.is_some() || self.data_dev.is_none()
+        };
+        if ours {
+            let text = Arc::clone(if primary { &self.primary_text } else { &self.clip_text });
+            self.type_text(&text);
+        } else {
+            let mut buf = std::mem::take(&mut self.paste_buf);
+            if self.fetch_selection(primary, &mut buf) {
+                // borrows the bytes unless they are not valid UTF-8
+                self.type_text(&String::from_utf8_lossy(&buf));
+            }
+            self.paste_buf = buf;
+        }
+    }
+
+    fn type_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.mark_used();
+        let Some(p) = self.focused_pane() else { return };
+        let bracketed = p.term.lock().map(|t| t.bracketed()).unwrap_or(false);
+        let fd = p.pty.fd;
+        paste_chunks(text, bracketed, |chunk| pty::write_all(fd, chunk));
+        if let Ok(mut t) = p.term.lock() {
+            t.to_bottom();
+            t.sel_clear();
+        }
+        self.dirty = true;
+    }
+
+    fn menu_action(&mut self, i: usize) {
+        self.menu = None;
+        match i {
+            0 => {
+                self.copy_selection();
+            }
+            1 => self.paste(false),
+            2 => self.split(false),
+            3 => self.split(true),
+            4 => {
+                if let Some(id) = self.tabs.get(self.active).map(|t| t.focus) {
+                    self.close_pane(id);
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    // keyboard ----------------------------------------------------------
+
+    fn mark_used(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        if let Some(p) = self.panes.get_mut(&tab.focus) {
+            p.used = true;
+        }
+    }
+
+    fn send_to_focus(&mut self, b: &[u8]) {
+        self.mark_used();
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(p) = self.panes.get(&tab.focus) else { return };
+        pty::write_all(p.pty.fd, b);
+        if let Ok(mut t) = p.term.lock() {
+            t.to_bottom();
+            t.sel_clear();
+        }
+    }
+
+    fn on_key(&mut self, code: u16, pressed: bool) {
+        if pressed {
+            self.pressed.insert(code);
+            self.reset_blink();
+            if self.menu.is_some() {
+                if code == 1 {
+                    self.menu = None;
+                    self.dirty = true;
+                }
+                return;
+            }
+            if self.try_shortcut(code) {
+                self.repeat = None;
+                self.arm_timer(0);
+                self.dirty = true;
+                return;
+            }
+            if let Some(b) = self.key_bytes(code) {
+                self.send_to_focus(&b);
+                if self.rep_rate > 0 {
+                    self.repeat = Some(code);
+                    let delay = (self.rep_delay.max(1) as u64) * 1_000_000;
+                    self.arm_timer(delay);
+                }
+            }
+            self.dirty = true;
+        } else {
+            self.pressed.remove(&code);
+            if self.repeat == Some(code) {
+                self.repeat = None;
+                self.arm_timer(0);
+            }
+        }
+    }
+
+    fn try_shortcut(&mut self, code: u16) -> bool {
+        let (ctrl, shift) = (self.mods.ctrl, self.mods.shift);
+        if ctrl && code == 15 {
+            // ctrl+tab / ctrl+shift+tab
+            let n = self.tabs.len();
+            if n > 1 {
+                self.active = if shift {
+                    (self.active + n - 1) % n
+                } else {
+                    (self.active + 1) % n
+                };
+                self.follow_tab = true;
+                self.relayout();
+            }
+            return true;
+        }
+        if !ctrl || !shift {
+            return false;
+        }
+        match code {
+            20 => {
+                self.new_tab(); // ctrl+shift+t
+                true
+            }
+            17 => {
+                // ctrl+shift+w: close pane (or tab when it is the only pane)
+                if let Some(id) = self.tabs.get(self.active).map(|t| t.focus) {
+                    self.close_pane(id);
+                }
+                true
+            }
+            46 => self.copy_selection(), // ctrl+shift+c: copy, else ^C passes on
+            47 => {
+                self.paste(false); // ctrl+shift+v
+                true
+            }
+            18 => {
+                self.split(false); // ctrl+shift+e: split right
+                true
+            }
+            24 => {
+                self.split(true); // ctrl+shift+o: split down
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Map an evdev key code to terminal bytes (US layout, no xkb dep).
+    fn key_bytes(&self, code: u16) -> Option<Vec<u8>> {
+        let (shift, ctrl, alt) = (self.mods.shift, self.mods.ctrl, self.mods.alt);
+        let m = 1 + shift as u32 + 2 * alt as u32 + 4 * ctrl as u32;
+        let app = self
+            .focused_pane()
+            .and_then(|p| p.term.lock().ok())
+            .map(|t| t.app_cursor())
+            .unwrap_or(false);
+
+        let seq: Option<Vec<u8>> = match code {
+            1 => Some(vec![0x1b]),
+            15 => Some(if shift && !ctrl && !alt { b"\x1b[Z".to_vec() } else { vec![b'\t'] }),
+            14 => Some(vec![0x7f]),
+            28 | 96 => Some(vec![b'\r']),
+            57 => Some(vec![if ctrl { 0x00 } else { b' ' }]),
+            102..=111 => {
+                let (fin, tilde) = match code {
+                    102 => (b'H', false),
+                    103 => (b'A', false),
+                    104 => (b'5', true),
+                    105 => (b'D', false),
+                    106 => (b'C', false),
+                    107 => (b'F', false),
+                    108 => (b'B', false),
+                    109 => (b'6', true),
+                    110 => (b'2', true),
+                    111 => (b'3', true),
+                    _ => return None,
+                };
+                let v = if tilde {
+                    if m > 1 {
+                        format!("\x1b[{};{}~", fin as char, m)
+                    } else {
+                        format!("\x1b[{}~", fin as char)
+                    }
+                } else if m > 1 {
+                    format!("\x1b[1;{}{}", m, fin as char)
+                } else if app {
+                    format!("\x1bO{}", fin as char)
+                } else {
+                    format!("\x1b[{}", fin as char)
+                };
+                Some(v.into_bytes())
+            }
+            59..=68 | 87 | 88 => {
+                let n = match code {
+                    59 => 11,
+                    60 => 12,
+                    61 => 13,
+                    62 => 14,
+                    63 => 15,
+                    64 => 17,
+                    65 => 18,
+                    66 => 19,
+                    67 => 20,
+                    68 => 21,
+                    87 => 23,
+                    88 => 24,
+                    _ => return None,
+                };
+                Some(
+                    if m > 1 {
+                        format!("\x1b[{};{}~", n, m)
+                    } else {
+                        format!("\x1b[{}~", n)
+                    }
+                    .into_bytes(),
+                )
+            }
+            _ => {
+                let (base, shifted): (u8, u8) = match code {
+                    2..=11 => (b"1234567890"[(code - 2) as usize], b"!@#$%^&*()"[(code - 2) as usize]),
+                    12 => (b'-', b'_'),
+                    13 => (b'=', b'+'),
+                    // letters follow the physical QWERTY rows
+                    16..=25 => (b"qwertyuiop"[(code - 16) as usize], 0),
+                    26 => (b'[', b'{'),
+                    27 => (b']', b'}'),
+                    30..=38 => (b"asdfghjkl"[(code - 30) as usize], 0),
+                    39 => (b';', b':'),
+                    40 => (b'\'', b'"'),
+                    41 => (b'`', b'~'),
+                    43 => (b'\\', b'|'),
+                    44..=50 => (b"zxcvbnm"[(code - 44) as usize], 0),
+                    51 => (b',', b'<'),
+                    52 => (b'.', b'>'),
+                    53 => (b'/', b'?'),
+                    55 => (b'*', b'*'),
+                    71 => (b'7', b'7'),
+                    72 => (b'8', b'8'),
+                    73 => (b'9', b'9'),
+                    74 => (b'-', b'-'),
+                    75 => (b'4', b'4'),
+                    76 => (b'5', b'5'),
+                    77 => (b'6', b'6'),
+                    78 => (b'+', b'+'),
+                    79 => (b'1', b'1'),
+                    80 => (b'2', b'2'),
+                    81 => (b'3', b'3'),
+                    82 => (b'0', b'0'),
+                    83 => (b'.', b'.'),
+                    86 => (b'<', b'>'),
+                    98 => (b'/', b'/'),
+                    _ => return None,
+                };
+                let letter = (16..=25).contains(&code)
+                    || (30..=38).contains(&code)
+                    || (44..=50).contains(&code);
+                let ch = if letter {
+                    if shift != self.mods.caps {
+                        base.to_ascii_uppercase()
+                    } else {
+                        base
+                    }
+                } else if shift {
+                    shifted
+                } else {
+                    base
+                };
+                if ctrl {
+                    if ch.is_ascii_alphabetic()
+                        || ch == b' '
+                        || ch == b'@'
+                        || ch == b'['
+                        || ch == b'\\'
+                        || ch == b']'
+                        || ch == b'^'
+                        || ch == b'_'
+                    {
+                        Some(vec![ch & 0x1f])
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(vec![ch])
+                }
+            }
+        };
+        seq.map(|mut v| {
+            if alt && !v.starts_with(&[0x1b]) {
+                v.insert(0, 0x1b);
+            }
+            v
+        })
+    }
+
+    fn arm_timer(&self, ns: u64) {
+        let ts = libc::itimerspec {
+            it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+            it_value: libc::timespec {
+                tv_sec: (ns / 1_000_000_000) as i64,
+                tv_nsec: (ns % 1_000_000_000) as i64,
+            },
+        };
+        unsafe {
+            libc::timerfd_settime(self.timer_fd, 0, &ts, std::ptr::null_mut());
+        }
+    }
+
+    fn on_repeat_fire(&mut self) {
+        let Some(code) = self.repeat else { return };
+        if !self.pressed.contains(&code) {
+            self.repeat = None;
+            return;
+        }
+        if self.menu.is_none() {
+            if let Some(b) = self.key_bytes(code) {
+                self.send_to_focus(&b);
+            }
+        }
+        if self.rep_rate > 0 {
+            self.arm_timer(1_000_000_000 / self.rep_rate.max(1) as u64);
+        }
+    }
+
+    // dead panes / async clipboard ---------------------------------------
+
+    fn reap_dead(&mut self) {
+        let Some(sh) = &self.shared else { return };
+        let dead: Vec<u32> = std::mem::take(&mut *sh.dead.lock().unwrap());
+        for id in dead {
+            if self.spare == Some(id) {
+                self.spare = None;
+            }
+            self.remove_pane(id); // first, so that it cannot be kept as the spare
+            self.close_pane(id);
+            self.dirty = true;
+        }
+        // OSC 52 clipboard from the focused pane
+        if let Some(p) = self.focused_pane() {
+            let clip = p.term.lock().ok().and_then(|mut t| t.clip.take());
+            if let Some(s) = clip {
+                if !s.is_empty() && s != *self.clip_text {
+                    self.set_clipboard(s);
+                }
+            }
+        }
+    }
+}
+
+// wayland dispatch -------------------------------------------------------
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+delegate_noop!(App: ignore wl_compositor::WlCompositor);
+delegate_noop!(App: ignore wl_surface::WlSurface);
+delegate_noop!(App: ignore wl_shm::WlShm);
+delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(App: ignore ZxdgDecorationManagerV1);
+delegate_noop!(App: ignore ZxdgToplevelDecorationV1);
+delegate_noop!(App: ignore ZwpPrimarySelectionDeviceManagerV1);
+delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
+
+impl Dispatch<wl_buffer::WlBuffer, ()> for App {
+    fn event(
+        app: &mut Self,
+        p: &wl_buffer::WlBuffer,
+        e: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = e {
+            if let Some(b) = app.bufs.iter_mut().find(|b| b.wl.as_ref() == Some(p)) {
+                b.busy = false;
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_callback::WlCallback,
+        e: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = e {
+            app.frame_pending = false;
+        }
+    }
+}
+
+impl Dispatch<wm::XdgWmBase, ()> for App {
+    fn event(
+        _: &mut Self,
+        p: &wm::XdgWmBase,
+        e: wm::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wm::Event::Ping { serial } = e {
+            p.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xs::XdgSurface, ()> for App {
+    fn event(
+        app: &mut Self,
+        p: &xs::XdgSurface,
+        e: xs::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xs::Event::Configure { serial } = e {
+            p.ack_configure(serial);
+            app.configured = true;
+            let (nw, nh) = app
+                .pending
+                .map_or((app.w, app.h), |(w, h)| {
+                    (if w > 0 { w } else { app.w }, if h > 0 { h } else { app.h })
+                });
+            app.pending = None;
+            app.apply_size(nw, nh);
+        }
+    }
+}
+
+impl Dispatch<xt::XdgToplevel, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &xt::XdgToplevel,
+        e: xt::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            xt::Event::Close => app.quit = true,
+            xt::Event::Configure { width, height, .. } => app.pending = Some((width, height)),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for App {
+    fn event(
+        app: &mut Self,
+        seat: &wl_seat::WlSeat,
+        e: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = e
+        {
+            if caps.contains(wl_seat::Capability::Pointer) && app.pointer.is_none() {
+                app.pointer = Some(seat.get_pointer(qh, ()));
+            }
+            if caps.contains(wl_seat::Capability::Keyboard) && app.keyboard.is_none() {
+                app.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for App {
+    fn event(
+        app: &mut Self,
+        ptr: &wl_pointer::WlPointer,
+        e: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            wl_pointer::Event::Enter { surface_x, surface_y, .. } => {
+                app.ppx = surface_x as i32;
+                app.ppy = surface_y as i32;
+            }
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                app.on_motion(surface_x as i32, surface_y as i32);
+            }
+            wl_pointer::Event::Button { serial, button, state, .. } => {
+                app.serial = serial;
+                let pressed = state == WEnum::Value(wl_pointer::ButtonState::Pressed);
+                let code = match button {
+                    BTN_LEFT => Some(0),
+                    BTN_MIDDLE => Some(1),
+                    BTN_RIGHT => Some(2),
+                    _ => None,
+                };
+                if code.is_some_and(|b| app.forward_button(b, pressed)) {
+                    return;
+                }
+                match (button, pressed) {
+                    (BTN_LEFT, true) => {
+                        app.btn1 = true;
+                        app.on_left_down(app.ppx, app.ppy);
+                    }
+                    (BTN_LEFT, false) => {
+                        app.btn1 = false;
+                        app.on_left_up();
+                    }
+                    (BTN_MIDDLE, true) => {
+                        if let Some(id) = app.pane_at(app.ppx, app.ppy) {
+                            if let Some(tab) = app.tabs.get_mut(app.active) {
+                                tab.focus = id;
+                            }
+                            app.paste(true);
+                        }
+                    }
+                    (BTN_RIGHT, true) => {
+                        app.menu = Some((app.ppx, app.ppy));
+                        app.dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            // sideways scrolling only means something over the tab bar
+            wl_pointer::Event::Axis { axis: WEnum::Value(axis), value, .. }
+                if axis == wl_pointer::Axis::VerticalScroll || app.ppy <= TAB_H =>
+            {
+                app.axis_px += value;
+                if ptr.version() < 5 {
+                    app.flush_scroll(); // no frame events on old seats
+                }
+            }
+            wl_pointer::Event::AxisValue120 { axis: WEnum::Value(axis), value120 }
+                if axis == wl_pointer::Axis::VerticalScroll || app.ppy <= TAB_H =>
+            {
+                app.axis_120 += value120;
+            }
+            wl_pointer::Event::Frame => app.flush_scroll(),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        e: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            wl_keyboard::Event::Keymap { fd, .. } => {
+                // we use our own built-in US layout; drop the keymap
+                drop(fd);
+            }
+            wl_keyboard::Event::Enter { serial, .. } => {
+                app.serial = serial;
+                app.focused = true;
+                app.reset_blink();
+                app.dirty = true;
+            }
+            // the release of a held key goes to whoever has focus now
+            wl_keyboard::Event::Leave { .. } => {
+                app.focused = false;
+                app.pressed.clear();
+                app.repeat = None;
+                app.arm_timer(0);
+                app.mods = Mods::default();
+                app.dirty = true;
+            }
+            wl_keyboard::Event::Key { serial, key, state, .. } => {
+                app.serial = serial;
+                app.on_key(key as u16, state == WEnum::Value(wl_keyboard::KeyState::Pressed));
+            }
+            wl_keyboard::Event::Modifiers { serial, mods_depressed, mods_locked, .. } => {
+                app.serial = serial;
+                app.mods.shift = mods_depressed & 0x1 != 0;
+                app.mods.caps = mods_locked & 0x2 != 0;
+                app.mods.ctrl = mods_depressed & 0x4 != 0;
+                app.mods.alt = mods_depressed & 0x8 != 0;
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                app.rep_rate = rate.max(0) as u32;
+                app.rep_delay = delay.max(0) as u32;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &ZwpPrimarySelectionDeviceV1,
+        e: zwp_primary_selection_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            zwp_primary_selection_device_v1::Event::DataOffer { offer } => {
+                app.pending_offer = Some((offer, Vec::new()));
+            }
+            zwp_primary_selection_device_v1::Event::Selection { id } => {
+                let new = id.map(|o| {
+                    let mimes = app
+                        .pending_offer
+                        .take()
+                        .and_then(|(po, m)| (po == o).then_some(m))
+                        .unwrap_or_default();
+                    (o, mimes)
+                });
+                if let Some((old, _)) = std::mem::replace(&mut app.prim_offer, new) {
+                    old.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // without this wayland-client panics on the first DataOffer event
+    event_created_child!(App, ZwpPrimarySelectionDeviceV1, [
+        zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (ZwpPrimarySelectionOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwpPrimarySelectionOfferV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        p: &ZwpPrimarySelectionOfferV1,
+        e: zwp_primary_selection_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_primary_selection_offer_v1::Event::Offer { mime_type } = e {
+            if let Some((po, m)) = &mut app.pending_offer {
+                if *po == *p {
+                    m.push(mime_type);
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionSourceV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        src: &ZwpPrimarySelectionSourceV1,
+        e: zwp_primary_selection_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            zwp_primary_selection_source_v1::Event::Send { fd, .. } => {
+                send_text(fd, app.primary_text.clone());
+            }
+            zwp_primary_selection_source_v1::Event::Cancelled => {
+                if let Some(s) = app.prim_source.take_if(|s| s.id() == src.id()) {
+                    s.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        e: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            wl_data_device::Event::DataOffer { id } => app.clip_pending = Some((id, Vec::new())),
+            wl_data_device::Event::Selection { id } => {
+                let new = id.map(|o| {
+                    let mimes = app
+                        .clip_pending
+                        .take()
+                        .and_then(|(po, m)| (po == o).then_some(m))
+                        .unwrap_or_default();
+                    (o, mimes)
+                });
+                if let Some((old, _)) = std::mem::replace(&mut app.clip_offer, new) {
+                    old.destroy();
+                }
+            }
+            // drag and drop is not supported: release its offer
+            wl_data_device::Event::Enter { id: Some(o), .. } => {
+                app.clip_pending = None;
+                o.destroy();
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(App, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
+    fn event(
+        app: &mut Self,
+        p: &wl_data_offer::WlDataOffer,
+        e: wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = e {
+            if let Some((po, m)) = &mut app.clip_pending {
+                if *po == *p {
+                    m.push(mime_type);
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for App {
+    fn event(
+        app: &mut Self,
+        src: &wl_data_source::WlDataSource,
+        e: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            wl_data_source::Event::Send { fd, .. } => send_text(fd, app.clip_text.clone()),
+            wl_data_source::Event::Cancelled => {
+                if let Some(s) = app.clip_source.take_if(|s| s.id() == src.id()) {
+                    s.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// main -------------------------------------------------------------------
+
+fn eventfd() -> io::Result<RawFd> {
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(fd)
+    }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // set before any thread starts; every shell inherits these
+    unsafe {
+        std::env::set_var("TERM", "xterm-256color");
+        std::env::set_var("COLORTERM", "truecolor");
+    }
+
+    // only two threads exist and the second barely allocates: one arena avoids
+    // glibc reserving a second 64 MiB heap
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
+
+    let conn = Connection::connect_to_env()?;
+    let (globals, mut queue) = registry_queue_init::<App>(&conn)?;
+    let qh = queue.handle();
+    let qh2 = qh.clone();
+
+    let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=5, ())?;
+    let shm: wl_shm::WlShm = globals.bind(&qh, 1..=2, ())?;
+    let base: wm::XdgWmBase = globals.bind(&qh, 1..=2, ())?;
+    let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=8, ())?;
+    let decor = globals.bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ());
+    let psm: Option<ZwpPrimarySelectionDeviceManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let ddm: Option<wl_data_device_manager::WlDataDeviceManager> = globals.bind(&qh, 1..=3, ()).ok();
+
+    let surface = compositor.create_surface(&qh, ());
+    let top = base.get_xdg_surface(&surface, &qh, ()).get_toplevel(&qh, ());
+    top.set_app_id("rterm".into());
+    top.set_title("Rterm".into());
+    top.set_min_size(360, 240);
+    match &decor {
+        Ok(m) => {
+            m.get_toplevel_decoration(&top, &qh, ()).set_mode(Mode::ServerSide);
+        }
+        Err(_) => eprintln!("[rterm] compositor has no xdg-decoration: no titlebar"),
+    }
+
+    let wake_main = eventfd().map_err(|e| format!("eventfd failed: {e}"))?;
+    let poller_wake = eventfd().map_err(|e| format!("eventfd failed: {e}"))?;
+    let timer_fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
+    if timer_fd < 0 {
+        return Err("timerfd_create failed".into());
+    }
+
+    let shared = Arc::new(pty::Shared {
+        terms: Mutex::new(HashMap::new()),
+        set: Mutex::new(Vec::new()),
+        dead: Mutex::new(Vec::new()),
+        wake: poller_wake,
+        notify_main: wake_main,
+    });
+    let poller = pty::start(shared.clone());
+
+    let mut app = App {
+        conn: conn.clone(),
+        qh,
+        surface,
+        shm,
+        bufs: Vec::with_capacity(2),
+        shown: Frame::default(),
+        frame_pending: false,
+        sync_since: None,
+        focused: false,
+        blink_on: true,
+        blink_at: Instant::now(),
+        w: DEFAULT_W,
+        h: DEFAULT_H,
+        configured: false,
+        pending: None,
+        pointer: None,
+        keyboard: None,
+        data_manager: ddm,
+        data_dev: None,
+        clip_source: None,
+        clip_offer: None,
+        clip_pending: None,
+        clip_text: Arc::default(),
+        paste_buf: Vec::new(),
+        prim_manager: psm,
+        prim_dev: None,
+        prim_source: None,
+        prim_offer: None,
+        pending_offer: None,
+        shared: Some(shared.clone()),
+        panes: HashMap::new(),
+        tabs: Vec::new(),
+        active: 0,
+        next_id: 1,
+        mods: Mods::default(),
+        pressed: HashSet::new(),
+        repeat: None,
+        rep_rate: 25,
+        rep_delay: 400,
+        timer_fd,
+        poller_wake,
+        ppx: 0,
+        ppy: 0,
+        btn1: false,
+        axis_acc: 0.0,
+        axis_px: 0.0,
+        axis_120: 0,
+        acc_120: 0,
+        mouse_held: None,
+        mouse_cell: (0, 0),
+        spare: None,
+        drag: None,
+        sel_pane: None,
+        last_click: None,
+        menu: None,
+        serial: 0,
+        primary_text: Arc::default(),
+        click_only: false,
+        layout: Vec::new(),
+        handles: Vec::new(),
+        tab_bar: TabBar::default(),
+        follow_tab: true,
+        dirty: false,
+        quit: false,
+    };
+
+    if let Some(mgr) = &app.prim_manager {
+        app.prim_dev = Some(mgr.get_device(&seat, &qh2, ()));
+    }
+    match &app.data_manager {
+        Some(mgr) => app.data_dev = Some(mgr.get_data_device(&seat, &qh2, ())),
+        None => eprintln!("[rterm] compositor has no clipboard support"),
+    }
+
+    app.surface.commit();
+    app.new_tab();
+
+    let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if ep < 0 {
+        return Err("epoll_create1 failed".into());
+    }
+    let ep = unsafe { OwnedFd::from_raw_fd(ep) };
+    let epfd = ep.as_raw_fd();
+    let wl_fd = conn.backend().poll_fd().as_raw_fd();
+
+    let epoll_add = |fd: RawFd| -> bool {
+        let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: fd as u64 };
+        unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) == 0 }
+    };
+    if !epoll_add(wl_fd) || !epoll_add(wake_main) || !epoll_add(timer_fd) {
+        return Err("epoll_ctl failed".into());
+    }
+
+    while !app.quit {
+        queue.dispatch_pending(&mut app)?;
+        if app.dirty && !app.quit && app.draw() {
+            app.dirty = false;
+        }
+        conn.flush()?;
+
+        if app.quit {
+            break;
+        }
+
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+
+        let mut evs = [libc::epoll_event { events: 0, u64: 0 }; MAX_EPOLL_EVENTS];
+        let n = unsafe { libc::epoll_wait(epfd, evs.as_mut_ptr(), MAX_EPOLL_EVENTS as i32, app.timeout_ms()) };
+
+        if n < 0 {
+            drop(guard);
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("epoll_wait failed: {err}").into());
+        }
+
+        let ready = &evs[..n as usize];
+        let has = |fd: RawFd| ready.iter().any(|e| e.u64 == fd as u64);
+
+        if has(wl_fd) {
+            match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            drop(guard);
+        }
+        // handle focus loss and key releases before the repeat timer
+        queue.dispatch_pending(&mut app)?;
+        app.on_timers();
+
+        if has(wake_main) {
+            pty::drain(wake_main);
+            app.reap_dead();
+            app.dirty = true; // shell output arrived
+        }
+        if has(timer_fd) {
+            let mut v: u64 = 0;
+            unsafe {
+                let _ = libc::read(timer_fd, (&raw mut v).cast(), 8);
+            }
+            if v > 0 {
+                app.on_repeat_fire();
+            }
+        }
+    }
+
+    // SIGHUP all panes so fish exits cleanly
+    let ids: Vec<u32> = app.panes.keys().copied().collect();
+    for id in ids {
+        app.remove_pane(id);
+    }
+    drop(app);
+    drop(poller);
+    unsafe {
+        libc::close(wake_main);
+        libc::close(poller_wake);
+        libc::close(timer_fd);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_titles_elide_in_the_middle() {
+        assert_eq!(elide_middle("short", 17), "short");
+        assert_eq!(elide_middle("Some very long tab name", 17), "Some ve...ab name");
+    }
+
+    #[test]
+    fn pasted_text_cannot_inject_escapes() {
+        assert_eq!(pasted("a\r\nb\x1b[201~", true), b"\x1b[200~a\rb[201~\x1b[201~");
+        assert_eq!(pasted("x\ry\nz\t\u{9b}", false), b"x\ry\rz\t");
+    }
+
+    fn pasted(text: &str, bracketed: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        paste_chunks(text, bracketed, |c| out.extend_from_slice(c));
+        out
+    }
+
+    #[test]
+    fn long_pastes_are_chunked_without_loss() {
+        let text = "ab€".repeat(5000);
+        assert_eq!(pasted(&text, false), text.as_bytes());
+    }
+}
