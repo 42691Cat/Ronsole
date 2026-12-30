@@ -1,14 +1,13 @@
-//! PTY management: one fish process per pane, one poller thread for all of
-//! them. fish is exec'd attached to its own controlling terminal (setsid +
-//! TIOCSCTTY) with no `-c` command, so it starts in interactive mode.
+//! PTY management: one fish process per pane. The pane master fds live in the
+//! UI thread's epoll (see main.rs): output is read and fed to the terminal
+//! parser inline, with no poller thread and no eventfd round-trips on the
+//! input -> echo path. fish is exec'd attached to its own controlling terminal
+//! (setsid + TIOCSCTTY) with no `-c` command, so it starts in interactive
+//! mode. Exited shells are reaped through SIGCHLD (signalfd in main).
 
-use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::RawFd;
-use std::sync::{Arc, Mutex};
-
-use crate::term::Term;
 
 pub struct Pty {
     pub fd: RawFd,
@@ -17,53 +16,14 @@ pub struct Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // HUP makes fish exit; closing the master releases the slave.
+        // HUP makes fish exit; closing the master releases the slave. The exit
+        // itself is reaped by the main loop (signalfd, or the kill list for a
+        // shell that ignores the hangup), so no reaper thread is needed here.
         unsafe {
             libc::kill(self.pid, libc::SIGHUP);
             libc::kill(self.pid, libc::SIGCONT);
             libc::close(self.fd);
         }
-        let pid = self.pid;
-        let _ = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || reap(pid));
-    }
-}
-
-/// Collect the exit status (no zombies), killing a shell that ignores the hangup.
-fn reap(pid: libc::pid_t) {
-    for _ in 0..100 {
-        if unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } != 0 {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    unsafe {
-        libc::kill(pid, libc::SIGKILL);
-        libc::waitpid(pid, std::ptr::null_mut(), 0);
-    }
-}
-
-/// State shared between the UI thread and the poller thread.
-pub struct Shared {
-    pub terms: Mutex<HashMap<u32, Arc<Mutex<Term>>>>,
-    pub set: Mutex<Vec<(u32, RawFd)>>,
-    pub dead: Mutex<Vec<u32>>,
-    /// eventfd the poller listens on (main writes to it after changing `set`)
-    pub wake: RawFd,
-    /// eventfd main listens on (poller writes it when data arrived)
-    pub notify_main: RawFd,
-}
-
-pub fn notify(fd: RawFd) {
-    let v = 1u64;
-    unsafe {
-        libc::write(fd, (&raw const v).cast(), 8);
-    }
-}
-
-pub fn drain(fd: RawFd) {
-    let mut v: u64 = 0;
-    unsafe {
-        libc::read(fd, (&raw mut v).cast(), 8);
     }
 }
 
@@ -71,12 +31,19 @@ pub fn write_all(fd: RawFd, mut b: &[u8]) {
     while !b.is_empty() {
         let n = unsafe { libc::write(fd, b.as_ptr().cast(), b.len()) };
         if n < 0 {
-            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                // the pty buffer is full (a large paste can outfill it): wait
+                // for room instead of dropping the rest of the input
+                Some(libc::EAGAIN) => {
+                    let mut pf = [libc::pollfd { fd, events: libc::POLLOUT, revents: 0 }];
+                    unsafe { libc::poll(pf.as_mut_ptr(), 1, -1) };
+                }
+                _ => return,
             }
-            return;
+        } else {
+            b = &b[n as usize..];
         }
-        b = &b[n as usize..];
     }
 }
 
@@ -84,13 +51,15 @@ pub fn write_all(fd: RawFd, mut b: &[u8]) {
 pub fn spawn(cols: usize, rows: usize) -> io::Result<Pty> {
     let mut master: libc::c_int = -1;
     let mut slave: libc::c_int = -1;
-    if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) } != 0 {
+    if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) } != 0 {
         return Err(io::Error::last_os_error());
     }
     // without CLOEXEC every new shell would hold the other panes' PTYs open
     unsafe {
         libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
         libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        // the UI thread drains the master with read-until-EAGAIN
+        libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
     }
     resize(master, cols, rows);
 
@@ -115,7 +84,8 @@ pub fn spawn(cols: usize, rows: usize) -> io::Result<Pty> {
         0 => unsafe {
             libc::close(master);
             libc::setsid();
-            // the shell must not inherit ignored or blocked signals
+            // the shell must not inherit ignored or blocked signals (this
+            // also clears the SIGCHLD mask of the signalfd setup in main)
             for sig in 1..32 {
                 libc::signal(sig, libc::SIG_DFL);
             }
@@ -160,119 +130,108 @@ pub fn resize(fd: RawFd, cols: usize, rows: usize) {
     }
 }
 
-/// Single background thread: poll()s every pane fd, feeds the terminal
-/// parsers, writes parser replies back to the pty and wakes the UI thread.
-pub fn start(shared: Arc<Shared>) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .stack_size(64 * 1024)
-        .name("pty-poller".into())
-        .spawn(move || poll_loop(shared))
-        .expect("spawn poller")
-}
-
-fn poll_loop(shared: Arc<Shared>) {
-    let mut buf = [0u8; 16384];
-    // reused on every wakeup so that polling does not allocate
-    let mut ids: Vec<u32> = Vec::new();
-    let mut pfds: Vec<libc::pollfd> = Vec::new();
-    let mut dead: Vec<u32> = Vec::new();
-    loop {
-        ids.clear();
-        pfds.clear();
-        for &(id, fd) in shared.set.lock().unwrap().iter() {
-            ids.push(id);
-            pfds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
-        }
-        pfds.push(libc::pollfd { fd: shared.wake, events: libc::POLLIN, revents: 0 });
-
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
-        if n <= 0 {
-            continue; // EINTR or no fds yet
-        }
-
-        if pfds.last().is_some_and(|p| p.revents & libc::POLLIN != 0) {
-            drain(shared.wake);
-        }
-
-        let mut fed = false;
-        for i in 0..ids.len() {
-            let (id, fd) = (ids[i], pfds[i].fd);
-            let rev = pfds[i].revents;
-            if rev == 0 {
-                continue;
-            }
-            if rev & libc::POLLNVAL != 0 {
-                dead.push(id);
-                continue;
-            }
-            if rev & libc::POLLIN != 0 {
-                // a pane closed during poll() may have had its fd number reused
-                if !shared.set.lock().unwrap().iter().any(|p| p.0 == id) {
-                    continue;
-                }
-                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-                if n <= 0 {
-                    dead.push(id);
-                    continue;
-                }
-                let term = shared.terms.lock().unwrap().get(&id).cloned();
-                if let Some(t) = term {
-                    let resp = {
-                        let mut t = t.lock().unwrap();
-                        t.feed(&buf[..n as usize]);
-                        std::mem::take(&mut t.resp)
-                    };
-                    if !resp.is_empty() {
-                        write_all(fd, &resp);
-                    }
-                    fed = true;
-                }
-            } else if rev & (libc::POLLHUP | libc::POLLERR) != 0 {
-                dead.push(id);
-            }
-        }
-        if !dead.is_empty() {
-            shared.set.lock().unwrap().retain(|(i, _)| !dead.contains(i));
-            shared.dead.lock().unwrap().append(&mut dead);
-            fed = true;
-        }
-        if fed {
-            notify(shared.notify_main);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    /// Poll and read once; Some(n) is a read result (n <= 0 included).
+    fn poll_read(fd: RawFd, ms: i32) -> Option<i32> {
+        let mut pf = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }];
+        if unsafe { libc::poll(pf.as_mut_ptr(), 1, ms) } <= 0 {
+            return None;
+        }
+        let mut buf = [0u8; 256];
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        Some(n as i32)
+    }
+
+    /// Data keeps draining until EOF: 0, or EIO on the pty master once the
+    /// slave side is gone (Linux reports EIO rather than a clean 0).
+    fn eof_within(fd: RawFd, ms: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < deadline {
+            if let Some(n) = poll_read(fd, 100) {
+                if n > 0 {
+                    continue;
+                }
+                let eagain = n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN);
+                if !eagain {
+                    return true; // 0 = EOF, other errors = the slave side is gone
+                }
+            }
+        }
+        false
+    }
 
     #[test]
     fn spawn_shell_interactive() {
-        // deterministic test env: sandboxes have no fish, so use /bin/sh if sandbox.
-        // in production fish is found first via execvp("fish") on PATH.
-        unsafe { std::env::set_var("SHELL", "/bin/sh") };
-        let mut pty = spawn(20, 5).expect("openpty/fork");
+        // The child must be predictable: execvp("fish") picks up whatever
+        // fish is installed on the host, and not every local fish exits on
+        // input that was written before the shell started reading (a fish
+        // built without its /usr/share/fish assets, for one, repaints its
+        // prompt forever). Hide fish from the PATH search so the fallback
+        // chain ends at /bin/sh, whose exit behaviour is guaranteed.
+        let hidden = std::env::temp_dir().join(format!("ronsole-empty-path-{}", std::process::id()));
+        std::fs::create_dir_all(&hidden).expect("temp dir");
+        let (old_path, old_shell) = (
+            std::env::var("PATH").unwrap_or_default(),
+            std::env::var("SHELL").unwrap_or_default(),
+        );
+        unsafe {
+            std::env::set_var("SHELL", "/bin/sh");
+            std::env::set_var("PATH", &hidden);
+        }
+        let pty = spawn(20, 5).expect("openpty/fork");
+        unsafe {
+            // the child took its own copy of the environment at fork
+            std::env::set_var("PATH", old_path);
+            std::env::set_var("SHELL", old_shell);
+        }
+        std::fs::remove_dir_all(&hidden).ok();
+
         assert!(pty.pid > 0);
         // child must still be alive
         assert_eq!(unsafe { libc::kill(pty.pid, 0) }, 0, "shell died immediately");
-        // write `exit\n` and expect EOF once fish quits
+        // write `exit\n` and expect EOF once the shell quits
         write_all(pty.fd, b"\nexit\n");
-        let mut pfds = [libc::pollfd { fd: pty.fd, events: libc::POLLIN, revents: 0 }];
-        let mut buf = [0u8; 256];
-        let mut got_eof = false;
-        for _ in 0..40 {
-            let n = unsafe { libc::poll(pfds.as_mut_ptr(), 1, 500) };
-            if n <= 0 {
-                continue;
-            }
-            let n = unsafe { libc::read(pty.fd, buf.as_mut_ptr().cast(), buf.len()) };
-            // Linux gives EIO (not 0) on the master once the slave side is gone
-            if n == 0 || (n < 0 && pfds[0].revents & libc::POLLHUP != 0) {
-                got_eof = true;
-                break;
-            }
-        }
-        assert!(got_eof, "shell did not exit after `exit`");
+        assert!(eof_within(pty.fd, 5000), "shell did not exit after `exit`");
+        // the app reaps through the signalfd; tests reap synchronously
+        let pid = pty.pid;
         drop(pty);
+        unsafe {
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+    }
+
+    /// When a real fish is on PATH it becomes the child, as in production.
+    /// This does not depend on fish reading piped input: only on it starting
+    /// (output arrives) and dying when HUPed, which is exactly how the app
+    /// reaps a pane whose shell exits.
+    #[test]
+    fn fish_start_and_hangup_when_present() {
+        let found = Command::new("sh")
+            .arg("-c")
+            .arg("command -v fish >/dev/null 2>&1")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !found {
+            return; // nothing to exercise without a fish
+        }
+        let pty = spawn(20, 5).expect("openpty/fork");
+        assert!(pty.pid > 0);
+        // a prompt or a greeting within a second: the shell started
+        assert!(poll_read(pty.fd, 1000).is_some_and(|n| n > 0), "fish produced no output");
+        // keep reading the master past Pty::drop (which SIGHUPs and closes)
+        let dup = unsafe { libc::dup(pty.fd) };
+        let pid = pty.pid;
+        drop(pty);
+        assert!(eof_within(dup, 3000), "fish ignored SIGHUP");
+        unsafe {
+            libc::close(dup);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
     }
 }
