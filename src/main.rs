@@ -1,7 +1,8 @@
 //! Ronsole a lightweight Wayland terminal emulator with tabs focused on efficiency
 //! raw libc + wayland-client, shm frame buffers, software-rendered
 //! bitmap font, bounded scrollback, tabs, resizable splits, right-click menu.
-//! Threads: main (Wayland + UI) and one pty poller (see pty.rs).
+//! One thread (main): the Wayland event loop, the pty reads, the key repeat
+//! timer and SIGCHLD reaping all live on one epoll (see pty.rs / term.rs).
 
 mod font;
 mod pty;
@@ -14,7 +15,7 @@ use std::{
     hash::{DefaultHasher, Hash as _, Hasher as _},
     io::{self, Read as _, Write as _},
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -46,7 +47,7 @@ use term::Term;
 
 // ui constants ----------------------------------------------------------
 
-const TAB_H: i32 = 34;
+const TAB_H: i32 = 28;
 const GAP: i32 = 4;
 const MAX_EPOLL_EVENTS: usize = 16;
 const DEFAULT_W: i32 = 1600;
@@ -55,8 +56,11 @@ const BLINK: Duration = Duration::from_millis(530);
 const SYNC_LIMIT: Duration = Duration::from_millis(150);
 
 const MAX_PASTE: usize = 1 << 20; // largest clipboard text accepted from others
-const POOL_STEP: usize = 1 << 20; // frame memory grows in steps of this size
+const POOL_STEP: usize = 1 << 20; // frame memory grows/shrinks in steps of this size
 const TAB_STEP: i32 = 60; // pixels per wheel notch over the tab bar
+const KILL_GRACE: Duration = Duration::from_secs(1); // a HUP'd shell gets this long
+const FLASH: Duration = Duration::from_millis(800); // how long the size bubble stays
+const READ_BUF: usize = 1 << 16; // pty read batch: fewer wakeups per MB of output
 
 const TAB_BG: u32 = font::rgb(22, 22, 27);
 const SEP: u32 = font::rgb(38, 38, 46);
@@ -76,6 +80,14 @@ const BTN_MIDDLE: u32 = 274;
 const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
 
 const MENU_ITEMS: [&str; 5] = ["COPY", "PASTE", "SPLIT RIGHT", "SPLIT DOWN", "CLOSE PANE"];
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim() {
+    unsafe { libc::malloc_trim(0) };
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim() {}
 
 // layout tree -----------------------------------------------------------
 
@@ -326,7 +338,9 @@ fn tab_close_rect(r: Rect) -> Rect {
     Rect::new(r.x + r.w - 17, r.y + 3, 15, r.h - 6)
 }
 
-/// What a frame buffer (or the screen) currently shows, as fingerprints.
+/// What the one frame buffer — and therefore the screen — currently shows, as
+/// fingerprints. With a single buffer the drawn and the committed pixels are
+/// the same, so one Frame drives both "draw this band" and "damage this band".
 #[derive(Default)]
 struct Frame {
     valid: bool,
@@ -378,9 +392,16 @@ struct Tab {
     focus: u32,
 }
 
-/// One shared-memory frame buffer. The memory is allocated once, grows only if
-/// the window outgrows it, and is reused for every frame and every resize. It is
-/// only drawn into while the compositor is not reading it.
+/// One shared-memory frame buffer — the only one. The memory is allocated once,
+/// grows only when the window outgrows it and shrinks back once the window
+/// stays much smaller, so a maximise/un-maximise cycle does not pin the peak
+/// size. Redraws are paced by the frame callback of the previous commit: by
+/// the time it fires the compositor has built a frame from this buffer.
+/// wl_buffer.release cannot pace a single buffer — a compositor keeps the
+/// buffer referenced for as long as it stays attached, and only releases it
+/// when a *different* buffer replaces it, so waiting for release here would
+/// deadlock the frame loop after the very first frame (weston and wlroots
+/// both behave this way).
 struct Buf {
     fd: OwnedFd,
     pool: wl_shm_pool::WlShmPool,
@@ -389,15 +410,13 @@ struct Buf {
     cap: usize, // bytes mapped
     w: i32,
     h: i32,
-    busy: bool,
-    frame: Frame,
 }
 
 impl Buf {
     fn new(shm: &wl_shm::WlShm, qh: &QueueHandle<App>, size: usize) -> io::Result<Buf> {
         let cap = size.next_multiple_of(POOL_STEP);
         unsafe {
-            let fd = libc::memfd_create(c"rterm".as_ptr(), libc::MFD_CLOEXEC);
+            let fd = libc::memfd_create(c"ronsole".as_ptr(), libc::MFD_CLOEXEC);
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -417,12 +436,15 @@ impl Buf {
                 return Err(io::Error::last_os_error());
             }
             let pool = shm.create_pool(fd.as_fd(), cap as i32, qh, ());
-            Ok(Buf { fd, pool, wl: None, ptr: p.cast(), cap, w: 0, h: 0, busy: false, frame: Frame::default() })
+            Ok(Buf { fd, pool, wl: None, ptr: p.cast(), cap, w: 0, h: 0 })
         }
     }
 
-    /// Make the (idle) buffer `w` x `h`, growing its memory only when needed.
-    fn fit(&mut self, qh: &QueueHandle<App>, w: i32, h: i32) -> io::Result<()> {
+    /// Make the (idle) buffer `w` x `h`, growing or shrinking its memory only
+    /// when the size change is worth a reallocation. A pool can only be made
+    /// bigger (per the wl_shm_pool spec), so shrinking trades it for a fresh,
+    /// smaller pool.
+    fn fit(&mut self, shm: &wl_shm::WlShm, qh: &QueueHandle<App>, w: i32, h: i32) -> io::Result<()> {
         if self.wl.is_some() && (self.w, self.h) == (w, h) {
             return Ok(());
         }
@@ -441,13 +463,32 @@ impl Buf {
             }
             self.cap = cap;
             self.pool.resize(cap as i32);
+        } else if self.cap > size + POOL_STEP {
+            // the window shrank a lot: give the memory back. The old buffer
+            // view is destroyed first (the buffer is idle here), because
+            // nothing may reference the pool past its new size.
+            if let Some(old) = self.wl.take() {
+                old.destroy();
+            }
+            let cap = size.next_multiple_of(POOL_STEP);
+            unsafe {
+                let p = libc::mremap(self.ptr.cast(), self.cap, cap, libc::MREMAP_MAYMOVE);
+                if p != libc::MAP_FAILED {
+                    self.ptr = p.cast();
+                    self.cap = cap;
+                    if libc::ftruncate(self.fd.as_raw_fd(), cap as libc::off_t) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    self.pool.destroy();
+                    self.pool = shm.create_pool(self.fd.as_fd(), cap as i32, qh, ());
+                }
+            }
         }
         if let Some(old) = self.wl.take() {
             old.destroy();
         }
         self.wl = Some(self.pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, qh, ()));
         (self.w, self.h) = (w, h);
-        self.frame.valid = false;
         Ok(())
     }
 }
@@ -468,9 +509,9 @@ struct App {
     conn: Connection,
     qh: QueueHandle<Self>,
     surface: wl_surface::WlSurface,
-    shm: wl_shm::WlShm,
-    bufs: Vec<Buf>,
-    shown: Frame, // the last frame committed, for damage
+    shm: wl_shm::WlShm, // for re-creating the pool when the window shrinks
+    buf: Buf,
+    frame: Frame, // what the buffer / the screen shows
     frame_pending: bool,
     sync_since: Option<Instant>,
     focused: bool,
@@ -498,7 +539,11 @@ struct App {
     prim_offer: Option<(ZwpPrimarySelectionOfferV1, Vec<String>)>,
     pending_offer: Option<(ZwpPrimarySelectionOfferV1, Vec<String>)>,
 
-    shared: Option<Arc<pty::Shared>>,
+    epfd: RawFd, // the epoll: wayland, timer, signalfd, every pane master fd
+    sigfd: RawFd, // SIGCHLD, for reaping pane shells
+    kill_list: Vec<(libc::pid_t, Instant)>, // HUP'd shells to reap or SIGKILL
+    read_buf: Vec<u8>, // reused per pty read, so reading does not allocate
+    flash: Option<(usize, usize, Instant)>, // cells x cells, shown while resizing
     panes: HashMap<u32, Pane>,
     tabs: Vec<Tab>,
     active: usize,
@@ -510,7 +555,6 @@ struct App {
     rep_rate: u32,
     rep_delay: u32,
     timer_fd: RawFd,
-    poller_wake: RawFd,
 
     ppx: i32,
     ppy: i32,
@@ -539,13 +583,14 @@ struct App {
 }
 
 impl App {
-    fn tab_title(&self, i: usize) -> String {
+    fn tab_title(&self, i: usize) -> Arc<str> {
+        static FISH: OnceLock<Arc<str>> = OnceLock::new();
         self.tabs
             .get(i)
             .and_then(|t| self.panes.get(&t.focus))
             .and_then(|p| p.term.lock().ok())
             .and_then(|t| t.title.clone())
-            .unwrap_or_else(|| "fish".into())
+            .unwrap_or_else(|| FISH.get_or_init(|| Arc::from("fish")).clone())
     }
 
     fn focused_pane(&self) -> Option<&Pane> {
@@ -557,13 +602,11 @@ impl App {
     fn spawn_pane(&mut self, cols: usize, rows: usize) -> io::Result<u32> {
         let term = Arc::new(Mutex::new(term::Term::new(cols, rows)));
         let p = pty::spawn(cols, rows)?;
+        if !self.epoll_add(p.fd) {
+            return Err(io::Error::other("epoll_ctl failed"));
+        }
         let id = self.next_id;
         self.next_id += 1;
-        if let Some(sh) = &self.shared {
-            sh.terms.lock().unwrap().insert(id, term.clone());
-            sh.set.lock().unwrap().push((id, p.fd));
-            pty::notify(self.poller_wake);
-        }
         self.panes.insert(id, Pane { term, pty: p, used: false });
         Ok(id)
     }
@@ -598,21 +641,20 @@ impl App {
                 self.relayout();
                 self.dirty = true;
             }
-            Err(e) => eprintln!("[rterm] failed to start shell: {e}"),
+            Err(e) => eprintln!("[ronsole] failed to start shell: {e}"),
         }
     }
 
     fn remove_pane(&mut self, id: u32) {
-        self.panes.remove(&id); // Pty::drop -> SIGHUP + fd close
-        if let Some(sh) = &self.shared {
-            sh.terms.lock().unwrap().remove(&id);
-            sh.set.lock().unwrap().retain(|(i, _)| *i != id);
-            pty::notify(self.poller_wake);
+        if let Some(p) = self.panes.remove(&id) {
+            self.epoll_del(p.pty.fd);
+            let pid = p.pty.pid;
+            drop(p); // Pty::drop: SIGHUP + SIGCONT + master close
+            // the exit is reaped when SIGCHLD arrives; a shell that ignores
+            // the hangup is killed once the grace period runs out
+            self.kill_list.push((pid, Instant::now() + KILL_GRACE));
         }
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        unsafe {
-            libc::malloc_trim(0);
-        }
+        trim();
     }
 
     fn close_tab(&mut self, ti: usize) {
@@ -707,38 +749,20 @@ impl App {
         if nw < 1 || nh < 1 {
             return;
         }
+        let shrunk = nw * nh <= self.w * self.h / 2;
         (self.w, self.h) = (nw, nh);
         self.follow_tab = true;
         self.relayout();
-        self.shown.valid = false; // a configure must be answered with a commit
+        self.frame.valid = false; // a configure must be answered with a commit
         self.frame_pending = false;
         self.dirty = true;
-    }
-
-    /// Index of an idle buffer, sized for the window. There are at most two and
-    /// they live as long as the window.
-    fn free_buffer(&mut self) -> Option<usize> {
-        let i = match self.bufs.iter().position(|b| !b.busy) {
-            Some(i) => i,
-            None if self.bufs.len() < 2 => {
-                let size = self.w as usize * self.h as usize * 4;
-                match Buf::new(&self.shm, &self.qh, size) {
-                    Ok(b) => self.bufs.push(b),
-                    Err(e) => {
-                        eprintln!("[rterm] frame buffer allocation failed: {e}");
-                        return None;
-                    }
-                }
-                self.bufs.len() - 1
-            }
-            None => return None,
-        };
-        match self.bufs[i].fit(&self.qh, self.w, self.h) {
-            Ok(()) => Some(i),
-            Err(e) => {
-                eprintln!("[rterm] frame buffer resize failed: {e}");
-                None
-            }
+        if shrunk {
+            trim(); // relayout released scrollback memory
+        }
+        // the "cells x cells" bubble while the window is being resized
+        let dims = self.focused_pane().and_then(|p| p.term.lock().ok()).map(|t| (t.cols, t.rows));
+        if let Some(d) = dims {
+            self.flash = Some((d.0, d.1, Instant::now()));
         }
     }
 
@@ -769,11 +793,16 @@ impl App {
             rect(r).hash(&mut h);
         }
         self.menu.is_some().hash(&mut h);
+        // the size bubble: its presence and dimensions; expiry flips it to None
+        self.flash.map(|(c, r, _)| (c, r)).hash(&mut h);
         h.finish()
     }
 
     /// Render the parts that changed and submit a frame. False means "not now,
-    /// try again later".
+    /// try again later" (no configure yet, or the previous frame's callback has
+    /// not fired). With one buffer the drawn and the committed pixels are the
+    /// same thing, so one Frame drives both which bands are drawn and which
+    /// are damaged.
     fn draw(&mut self) -> bool {
         if !self.configured || self.frame_pending {
             return false;
@@ -781,32 +810,31 @@ impl App {
         if self.sync_hold() {
             return false;
         }
-        let Some(bi) = self.free_buffer() else { return false };
+        if self.buf.fit(&self.shm, &self.qh, self.w, self.h).is_err() {
+            eprintln!("[ronsole] frame buffer resize failed");
+            return false;
+        }
         let (w, h) = (self.w, self.h);
         let tab_key = self.update_tab_bar();
         let layout_key = self.layout_key();
-        // `have`: what this buffer holds. `shown`: what is on screen. With two
-        // buffers these differ, so they are tracked separately.
-        let mut have = std::mem::take(&mut self.bufs[bi].frame);
-        let mut shown = std::mem::take(&mut self.shown);
+        let mut frame = std::mem::take(&mut self.frame);
         // the menu floats over the panes: while it is open, redraw everything
         let menu = self.menu.is_some();
-        let full = menu || !have.valid || have.layout != layout_key;
-        let full_damage = menu || !shown.valid || shown.layout != layout_key;
-        let mut damaged = full_damage;
+        let full = menu || !frame.valid || frame.layout != layout_key;
 
-        let px = unsafe { std::slice::from_raw_parts_mut(self.bufs[bi].ptr, (w * h) as usize) };
+        let px = unsafe { std::slice::from_raw_parts_mut(self.buf.ptr, (w * h) as usize) };
         let mut c = Canvas::new(w, h, px);
 
         if full {
             c.rect(0, 0, w, h, font::BG_TERM);
         }
-        if full || have.tabs != tab_key {
+        if full || frame.tabs != tab_key {
             self.draw_tab_bar(&mut c);
         }
-        if full_damage {
+        let mut damaged = full;
+        if full {
             self.surface.damage(0, 0, w, h);
-        } else if shown.tabs != tab_key {
+        } else if frame.tabs != tab_key {
             self.surface.damage(0, 0, w, TAB_H + 1);
             damaged = true;
         }
@@ -815,19 +843,38 @@ impl App {
         let mut slot = 0;
         for &(id, r) in &self.layout {
             // one lock for both the key and the pixels, so they always agree
-            let Some(Ok(t)) = self.panes.get(&id).map(|p| p.term.lock()) else { continue };
+            let Some(Ok(mut t)) = self.panes.get(&id).map(|p| p.term.lock()) else { continue };
             let cursor_here = Some(id) == focus && self.focused;
             c.set_clip(Some(r));
-            for vr in 0..Term::bands(r, font::S) {
-                let band = t.band(vr, r, font::S, cursor_here, self.blink_on);
-                let key = band.key();
-                if update_key(&mut have.rows, slot, key) || full {
-                    band.draw(&mut c);
-                }
-                if update_key(&mut shown.rows, slot, key) && !full_damage {
-                    let b = band.rect();
-                    self.surface.damage(b.x, b.y, b.w, b.h);
+            let nband = Term::bands(r);
+            let vis_rows = (r.h / font::CELL_H).max(1) as usize;
+            // A plain scroll needs no per-band redraw: the pixels are moved up
+            // wholesale and only the new bottom rows are drawn.
+            if !full && t.view == 0 && t.scrolled > 0 {
+                let k = t.scrolled as usize;
+                if k < vis_rows {
+                    c.shift_up(r, k as i32 * font::CELL_H);
+                    self.surface.damage(r.x, r.y, r.w, r.h);
                     damaged = true;
+                    let end = slot + nband;
+                    if end <= frame.rows.len() {
+                        // the stored keys travel with the content they describe
+                        frame.rows[slot..end].rotate_left(k);
+                        frame.rows[end - k..end].fill(u64::MAX); // the new bottom rows
+                    }
+                }
+            }
+            t.scrolled = 0;
+            for vr in 0..nband {
+                let band = t.band(vr, r, cursor_here, self.blink_on);
+                let key = band.key();
+                if update_key(&mut frame.rows, slot, key) || full {
+                    band.draw(&mut c);
+                    if !full {
+                        let b = band.rect();
+                        self.surface.damage(b.x, b.y, b.w, b.h);
+                        damaged = true;
+                    }
                 }
                 slot += 1;
             }
@@ -844,15 +891,17 @@ impl App {
         if menu {
             self.draw_menu(&mut c);
         }
+        if let Some((cols, rows, at)) = self.flash
+            && Instant::now() < at + FLASH
+        {
+            self.draw_size_flash(&mut c, cols, rows);
+        }
 
-        (have.valid, have.layout, have.tabs) = (true, layout_key, tab_key);
-        (shown.valid, shown.layout, shown.tabs) = (true, layout_key, tab_key);
-        self.bufs[bi].frame = have;
-        self.shown = shown;
+        (frame.valid, frame.layout, frame.tabs) = (true, layout_key, tab_key);
+        self.frame = frame;
 
         if damaged {
-            self.bufs[bi].busy = true;
-            self.surface.attach(self.bufs[bi].wl.as_ref(), 0, 0);
+            self.surface.attach(self.buf.wl.as_ref(), 0, 0);
             self.surface.frame(&self.qh, ());
             self.surface.commit();
             self.frame_pending = true;
@@ -866,7 +915,9 @@ impl App {
         let now = Instant::now();
         let blink = self.focused.then_some(self.blink_at);
         let sync = self.sync_since.map(|t| t + SYNC_LIMIT).filter(|&t| t > now);
-        [blink, sync]
+        let kill = self.kill_list.iter().map(|&(_, at)| at).min();
+        let flash = self.flash.map(|(_, _, at)| at + FLASH);
+        [blink, sync, kill, flash]
             .into_iter()
             .flatten()
             .min()
@@ -880,6 +931,11 @@ impl App {
             self.blink_at = now + BLINK;
             self.dirty = true;
         }
+        if self.flash.is_some_and(|(_, _, at)| now >= at + FLASH) {
+            self.flash = None;
+            self.dirty = true;
+        }
+        self.check_kill_list();
     }
 
     fn reset_blink(&mut self) {
@@ -891,10 +947,12 @@ impl App {
 
     fn tab_width(&self, title_chars: usize) -> i32 {
         let close = if self.tabs.len() > 1 { 18 } else { 0 };
-        (24 + title_chars.min(100) as i32 * 6 * font::S + close).clamp(64, 240)
+        (24 + title_chars.min(100) as i32 * font::CELL_W + close).clamp(64, 240)
     }
 
-    /// Lay out the tab bar and return a fingerprint of how it looks.
+    /// Lay out the tab bar and return a fingerprint of how it looks. Titles are
+    /// hashed in place: the shell shares them as `Arc<str>`, so no `String`
+    /// per tab per frame is allocated.
     fn update_tab_bar(&mut self) -> u64 {
         let mut hasher = DefaultHasher::new();
         let mut rects = std::mem::take(&mut self.tab_bar.tabs);
@@ -976,7 +1034,7 @@ impl App {
         c.rect(0, 0, self.w, TAB_H, TAB_BG);
         c.rect(0, TAB_H, self.w, 1, SEP);
         let bar = &self.tab_bar;
-        let ty = |r: Rect| r.y + (r.h - 7 * font::S) / 2;
+        let ty = |r: Rect| r.y + (r.h - font::GH) / 2;
 
         c.set_clip(Some(bar.strip));
         for (i, &r) in bar.tabs.iter().enumerate() {
@@ -986,9 +1044,13 @@ impl App {
             let active = i == self.active;
             // room left for text after the padding and the close button
             let room = r.w - 10 - if self.tabs.len() > 1 { 20 } else { 10 };
-            let title = elide_middle(&self.tab_title(i), (room / (6 * font::S)) as usize);
-            c.round_rect(r, 6, if active { ACCENT } else { SURF });
-            c.text(r.x + 10, ty(r), &title, if active { WHITE } else { DIM });
+            let title = self.tab_title(i); // an Arc bump, no allocation
+            let maxc = (room / font::CELL_W) as usize;
+            // elide (and allocate) only when the title does not fit
+            let elided = (title.chars().count() > maxc).then(|| elide_middle(&title, maxc));
+            let shown: &str = elided.as_deref().unwrap_or(&title);
+            c.round_rect(r, 5, if active { ACCENT } else { SURF });
+            c.text(r.x + 10, ty(r), shown, if active { WHITE } else { DIM });
             if self.tabs.len() > 1 {
                 let xr = tab_close_rect(r);
                 c.text(xr.x + 2, ty(xr), "X", if active { WHITE } else { MUT });
@@ -999,11 +1061,21 @@ impl App {
         if let Some([left, right]) = bar.arrows {
             for (r, label, on) in [(left, "<", bar.scroll > 0), (right, ">", bar.scroll < bar.max_scroll)] {
                 c.round_rect(r, 6, SURF);
-                c.text_center(r, label, if on { WHITE } else { MUT }, font::S);
+                c.text_center(r, label, if on { WHITE } else { MUT });
             }
         }
         c.round_rect(bar.plus, 6, SURF);
-        c.text_center(bar.plus, "+", WHITE, font::S);
+        c.text_center(bar.plus, "+", WHITE);
+    }
+
+    /// The "cols×rows" bubble shown while the window is being resized.
+    fn draw_size_flash(&self, c: &mut Canvas, cols: usize, rows: usize) {
+        let s = format!("{cols}×{rows}");
+        let tw = s.chars().count() as i32 * font::CELL_W - 1;
+        let r = Rect::new((self.w - tw - 24) / 2, (self.h - font::GH - 16) / 2, tw + 24, font::GH + 16);
+        c.round_rect(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4), 6, font::CURSOR);
+        c.round_rect(r, 5, SURF);
+        c.text_center(r, &s, WHITE);
     }
 
     // menu --------------------------------------------------------------
@@ -1033,7 +1105,7 @@ impl App {
             if hov {
                 c.round_rect(Rect::new(r.x, r.y + 1, r.w, r.h - 2), 4, ACCENT);
             }
-            c.text(r.x + 10, r.y + (r.h - 7 * font::S) / 2, item, if hov { WHITE } else { DIM });
+            c.text(r.x + 10, r.y + (r.h - font::GH) / 2, item, if hov { WHITE } else { DIM });
         }
     }
 
@@ -1046,7 +1118,8 @@ impl App {
     fn sel_row_at(&self, x: i32, y: i32, pane: Rect, t: &term::Term) -> (usize, usize) {
         let col = (((x - pane.x) / font::CELL_W).max(0)) as usize;
         let vis = (((y - pane.y) / font::CELL_H).max(0)) as usize;
-        (col, t.abs_row(vis))
+        let row = t.abs_row(vis);
+        (if t.is_double(row) { col / 2 } else { col }, row)
     }
 
     fn on_left_down(&mut self, x: i32, y: i32) {
@@ -1326,7 +1399,7 @@ impl App {
 
     fn copy_selection(&mut self) -> bool {
         let Some(p) = self.focused_pane() else { return false };
-        let text = p.term.lock().ok().and_then(|t| t.sel_text());
+        let text = p.term.lock().ok().and_then(|mut t| t.sel_text());
         match text {
             Some(s) if !s.is_empty() => {
                 self.set_clipboard(s);
@@ -1347,7 +1420,7 @@ impl App {
             let Some(mime) = text_mime(mimes) else { return false };
             receive_into(&self.conn, |fd| off.receive(mime.into(), fd), out)
         };
-        read.map_err(|e| eprintln!("[rterm] paste failed: {e}")).is_ok()
+        read.map_err(|e| eprintln!("[ronsole] paste failed: {e}")).is_ok()
     }
 
     fn paste(&mut self, primary: bool) {
@@ -1513,17 +1586,32 @@ impl App {
     fn key_bytes(&self, code: u16) -> Option<Vec<u8>> {
         let (shift, ctrl, alt) = (self.mods.shift, self.mods.ctrl, self.mods.alt);
         let m = 1 + shift as u32 + 2 * alt as u32 + 4 * ctrl as u32;
-        let app = self
+        let (app, vt52, newline) = self
             .focused_pane()
             .and_then(|p| p.term.lock().ok())
-            .map(|t| t.app_cursor())
-            .unwrap_or(false);
+            .map(|t| (t.app_cursor(), t.vt52_mode(), t.newline_mode()))
+            .unwrap_or_default();
 
         let seq: Option<Vec<u8>> = match code {
             1 => Some(vec![0x1b]),
             15 => Some(if shift && !ctrl && !alt { b"\x1b[Z".to_vec() } else { vec![b'\t'] }),
             14 => Some(vec![0x7f]),
-            28 | 96 => Some(vec![b'\r']),
+            28 | 96 => Some(if newline { b"\r\n".to_vec() } else { vec![b'\r'] }),
+            // VT52 mode: up, left, right, down have their own short form
+            103 | 105 | 106 | 108 if vt52 => {
+                let fin = match code {
+                    103 => b'A',
+                    105 => b'D',
+                    106 => b'C',
+                    _ => b'B',
+                };
+                Some(vec![0x1b, fin])
+            }
+            // F1-F4 are SS3 P..S in xterm (and in its terminfo entry)
+            59..=62 => {
+                let fin = char::from(b'P' + (code - 59) as u8);
+                Some(if m > 1 { format!("\x1b[1;{m}{fin}") } else { format!("\x1bO{fin}") }.into_bytes())
+            }
             57 => Some(vec![if ctrl { 0x00 } else { b' ' }]),
             102..=111 => {
                 let (fin, tilde) = match code {
@@ -1554,12 +1642,8 @@ impl App {
                 };
                 Some(v.into_bytes())
             }
-            59..=68 | 87 | 88 => {
+            63..=68 | 87 | 88 => {
                 let n = match code {
-                    59 => 11,
-                    60 => 12,
-                    61 => 13,
-                    62 => 14,
                     63 => 15,
                     64 => 17,
                     65 => 18,
@@ -1685,28 +1769,105 @@ impl App {
         }
     }
 
-    // dead panes / async clipboard ---------------------------------------
+    // epoll / pty output / dead shells -----------------------------------
 
-    fn reap_dead(&mut self) {
-        let Some(sh) = &self.shared else { return };
-        let dead: Vec<u32> = std::mem::take(&mut *sh.dead.lock().unwrap());
-        for id in dead {
-            if self.spare == Some(id) {
-                self.spare = None;
+    fn epoll_add(&self, fd: RawFd) -> bool {
+        let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: fd as u64 };
+        unsafe { libc::epoll_ctl(self.epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) == 0 }
+    }
+
+    fn epoll_del(&self, fd: RawFd) -> bool {
+        unsafe { libc::epoll_ctl(self.epfd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) == 0 }
+    }
+
+    /// Read shell output into its terminal until the pty is drained (the
+    /// master is non-blocking). Returns true when data arrived (the caller
+    /// marks the frame dirty). EOF or EIO on the master means the shell is
+    /// gone and the pane closes.
+    fn on_pty_ready(&mut self, fd: RawFd) -> bool {
+        let Some(id) = self.panes.iter().find(|(_, p)| p.pty.fd == fd).map(|(i, _)| *i) else {
+            return false; // a pane closed earlier in this batch
+        };
+        let Some(term) = self.panes.get(&id).map(|p| p.term.clone()) else { return false };
+        let mut fed = false;
+        // Drain in place instead of one read per wakeup: the epoll fires once
+        // for the whole batch, so each loop round handles up to ~512 KiB.
+        for _ in 0..8 {
+            let n = unsafe { libc::read(fd, self.read_buf.as_mut_ptr().cast(), self.read_buf.len()) };
+            if n <= 0 {
+                let e = io::Error::last_os_error();
+                if n < 0 && e.kind() == io::ErrorKind::WouldBlock {
+                    break; // drained
+                }
+                if self.spare == Some(id) {
+                    self.spare = None; // first, so it cannot be kept as the spare
+                }
+                self.remove_pane(id);
+                self.close_pane(id);
+                self.dirty = true;
+                return fed;
             }
-            self.remove_pane(id); // first, so that it cannot be kept as the spare
-            self.close_pane(id);
-            self.dirty = true;
-        }
-        // OSC 52 clipboard from the focused pane
-        if let Some(p) = self.focused_pane() {
-            let clip = p.term.lock().ok().and_then(|mut t| t.clip.take());
-            if let Some(s) = clip {
-                if !s.is_empty() && s != *self.clip_text {
-                    self.set_clipboard(s);
+            fed = true;
+            let resp = {
+                let Ok(mut t) = term.lock() else { return fed };
+                t.feed(&self.read_buf[..n as usize]);
+                std::mem::take(&mut t.resp)
+            };
+            if !resp.is_empty() {
+                pty::write_all(fd, &resp);
+            }
+            // OSC 52 clipboard from the focused pane
+            if self.tabs.get(self.active).is_some_and(|t| t.focus == id) {
+                if let Some(s) = term.lock().ok().and_then(|mut t| t.clip.take()) {
+                    if !s.is_empty() && s != *self.clip_text {
+                        self.set_clipboard(s);
+                    }
                 }
             }
         }
+        fed
+    }
+
+    /// Drain pending SIGCHLD notifications and reap every exited shell.
+    fn reap_children(&mut self) {
+        let size = std::mem::size_of::<libc::signalfd_siginfo>();
+        let mut info = unsafe { std::mem::zeroed::<libc::signalfd_siginfo>() };
+        loop {
+            let n = unsafe { libc::read(self.sigfd, (&raw mut info).cast(), size) };
+            if n != size as isize {
+                break; // drained (or coalesced: the waitpid loop catches the rest)
+            }
+        }
+        let mut st: libc::c_int = 0;
+        let mut reaped: Vec<libc::pid_t> = Vec::new();
+        loop {
+            let pid = unsafe { libc::waitpid(-1, (&raw mut st).cast(), libc::WNOHANG) };
+            if pid <= 0 {
+                break;
+            }
+            reaped.push(pid);
+        }
+        if !reaped.is_empty() {
+            self.kill_list.retain(|&(p, _)| !reaped.contains(&p));
+        }
+    }
+
+    /// Pane shells that were SIGHUP'd: reap them once they exit, and SIGKILL
+    /// the rare one that ignores the hangup once the grace period runs out.
+    fn check_kill_list(&mut self) {
+        let now = Instant::now();
+        self.kill_list.retain(|&(pid, at)| {
+            if now < at {
+                return true;
+            }
+            unsafe {
+                if libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) == 0 {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, std::ptr::null_mut(), 0);
+                }
+            }
+            false
+        });
     }
 }
 
@@ -1728,27 +1889,11 @@ delegate_noop!(App: ignore wl_compositor::WlCompositor);
 delegate_noop!(App: ignore wl_surface::WlSurface);
 delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(App: ignore wl_buffer::WlBuffer); // release is never sent for a re-attached buffer
 delegate_noop!(App: ignore ZxdgDecorationManagerV1);
 delegate_noop!(App: ignore ZxdgToplevelDecorationV1);
 delegate_noop!(App: ignore ZwpPrimarySelectionDeviceManagerV1);
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
-
-impl Dispatch<wl_buffer::WlBuffer, ()> for App {
-    fn event(
-        app: &mut Self,
-        p: &wl_buffer::WlBuffer,
-        e: wl_buffer::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_buffer::Event::Release = e {
-            if let Some(b) = app.bufs.iter_mut().find(|b| b.wl.as_ref() == Some(p)) {
-                b.busy = false;
-            }
-        }
-    }
-}
 
 impl Dispatch<wl_callback::WlCallback, ()> for App {
     fn event(
@@ -1798,7 +1943,14 @@ impl Dispatch<xs::XdgSurface, ()> for App {
                     (if w > 0 { w } else { app.w }, if h > 0 { h } else { app.h })
                 });
             app.pending = None;
-            app.apply_size(nw, nh);
+            if (nw, nh) == (app.w, app.h) && app.frame.valid {
+                // Compositors also send a configure whenever focus changes (the
+                // toplevel's activate state). The size did not change, so no
+                // resize work — and no size bubble — just answer with a commit.
+                app.surface.commit();
+            } else {
+                app.apply_size(nw, nh);
+            }
         }
     }
 }
@@ -1939,6 +2091,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
             // the release of a held key goes to whoever has focus now
             wl_keyboard::Event::Leave { .. } => {
                 app.focused = false;
+                app.blink_on = true; // the timer stops: do not leave blinking text hidden
                 app.pressed.clear();
                 app.repeat = None;
                 app.arm_timer(0);
@@ -2123,15 +2276,6 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
 
 // main -------------------------------------------------------------------
 
-fn eventfd() -> io::Result<RawFd> {
-    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-    if fd < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(fd)
-    }
-}
-
 fn main() -> Result<(), Box<dyn Error>> {
     // set before any thread starts; every shell inherits these
     unsafe {
@@ -2139,8 +2283,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::env::set_var("COLORTERM", "truecolor");
     }
 
-    // only two threads exist and the second barely allocates: one arena avoids
-    // glibc reserving a second 64 MiB heap
+    // only short-lived helper threads exist and they barely allocate: one
+    // arena avoids glibc reserving a second 64 MiB heap
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 1);
@@ -2161,39 +2305,51 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let surface = compositor.create_surface(&qh, ());
     let top = base.get_xdg_surface(&surface, &qh, ()).get_toplevel(&qh, ());
-    top.set_app_id("rterm".into());
-    top.set_title("Rterm".into());
+    top.set_app_id("ronsole".into());
+    top.set_title("Ronsole".into());
     top.set_min_size(360, 240);
     match &decor {
         Ok(m) => {
             m.get_toplevel_decoration(&top, &qh, ()).set_mode(Mode::ServerSide);
         }
-        Err(_) => eprintln!("[rterm] compositor has no xdg-decoration: no titlebar"),
+        Err(_) => eprintln!("[ronsole] compositor has no xdg-decoration: no titlebar"),
     }
 
-    let wake_main = eventfd().map_err(|e| format!("eventfd failed: {e}"))?;
-    let poller_wake = eventfd().map_err(|e| format!("eventfd failed: {e}"))?;
     let timer_fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
     if timer_fd < 0 {
         return Err("timerfd_create failed".into());
     }
 
-    let shared = Arc::new(pty::Shared {
-        terms: Mutex::new(HashMap::new()),
-        set: Mutex::new(Vec::new()),
-        dead: Mutex::new(Vec::new()),
-        wake: poller_wake,
-        notify_main: wake_main,
-    });
-    let poller = pty::start(shared.clone());
+    // SIGCHLD becomes an fd, so exited shells are reaped from the main loop
+    // with no reaper threads. It must be blocked before the first pane forks;
+    // the fork child resets its own mask (see pty.rs).
+    let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let sigfd = unsafe {
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGCHLD);
+        libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
+        libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC)
+    };
+    if sigfd < 0 {
+        return Err("signalfd failed".into());
+    }
+    let sigfd_f = unsafe { OwnedFd::from_raw_fd(sigfd) };
 
+    let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if ep < 0 {
+        return Err("epoll_create1 failed".into());
+    }
+    let ep = unsafe { OwnedFd::from_raw_fd(ep) };
+    let epfd = ep.as_raw_fd();
+
+    let buf = Buf::new(&shm, &qh, DEFAULT_W as usize * DEFAULT_H as usize * 4)?;
     let mut app = App {
         conn: conn.clone(),
         qh,
         surface,
         shm,
-        bufs: Vec::with_capacity(2),
-        shown: Frame::default(),
+        buf,
+        frame: Frame::default(),
         frame_pending: false,
         sync_since: None,
         focused: false,
@@ -2217,7 +2373,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         prim_source: None,
         prim_offer: None,
         pending_offer: None,
-        shared: Some(shared.clone()),
+        epfd,
+        sigfd,
+        kill_list: Vec::new(),
+        read_buf: vec![0; READ_BUF],
+        flash: None,
         panes: HashMap::new(),
         tabs: Vec::new(),
         active: 0,
@@ -2228,7 +2388,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         rep_rate: 25,
         rep_delay: 400,
         timer_fd,
-        poller_wake,
         ppx: 0,
         ppy: 0,
         btn1: false,
@@ -2259,27 +2418,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     match &app.data_manager {
         Some(mgr) => app.data_dev = Some(mgr.get_data_device(&seat, &qh2, ())),
-        None => eprintln!("[rterm] compositor has no clipboard support"),
+        None => eprintln!("[ronsole] compositor has no clipboard support"),
+    }
+
+    let wl_fd = conn.backend().poll_fd().as_raw_fd();
+    if !app.epoll_add(wl_fd) || !app.epoll_add(app.sigfd) || !app.epoll_add(timer_fd) {
+        return Err("epoll_ctl failed".into());
     }
 
     app.surface.commit();
     app.new_tab();
-
-    let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-    if ep < 0 {
-        return Err("epoll_create1 failed".into());
-    }
-    let ep = unsafe { OwnedFd::from_raw_fd(ep) };
-    let epfd = ep.as_raw_fd();
-    let wl_fd = conn.backend().poll_fd().as_raw_fd();
-
-    let epoll_add = |fd: RawFd| -> bool {
-        let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: fd as u64 };
-        unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) == 0 }
-    };
-    if !epoll_add(wl_fd) || !epoll_add(wake_main) || !epoll_add(timer_fd) {
-        return Err("epoll_ctl failed".into());
-    }
 
     while !app.quit {
         queue.dispatch_pending(&mut app)?;
@@ -2311,6 +2459,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         let ready = &evs[..n as usize];
         let has = |fd: RawFd| ready.iter().any(|e| e.u64 == fd as u64);
 
+        // shell output, shell exits and the key repeat timer, without the
+        // wayland fd, are handled first
+        let mut fed = false;
+        for &e in ready {
+            let fd = e.u64 as RawFd;
+            if fd == wl_fd {
+                continue;
+            }
+            if fd == app.sigfd {
+                app.reap_children();
+            } else if fd == timer_fd {
+                let mut v: u64 = 0;
+                unsafe {
+                    let _ = libc::read(timer_fd, (&raw mut v).cast(), 8);
+                }
+                if v > 0 {
+                    app.on_repeat_fire();
+                }
+            } else {
+                fed |= app.on_pty_ready(fd);
+            }
+        }
+
         if has(wl_fd) {
             match guard.read() {
                 Ok(_) => {}
@@ -2324,19 +2495,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         queue.dispatch_pending(&mut app)?;
         app.on_timers();
 
-        if has(wake_main) {
-            pty::drain(wake_main);
-            app.reap_dead();
+        if fed {
             app.dirty = true; // shell output arrived
-        }
-        if has(timer_fd) {
-            let mut v: u64 = 0;
-            unsafe {
-                let _ = libc::read(timer_fd, (&raw mut v).cast(), 8);
-            }
-            if v > 0 {
-                app.on_repeat_fire();
-            }
         }
     }
 
@@ -2346,10 +2506,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         app.remove_pane(id);
     }
     drop(app);
-    drop(poller);
+    drop(sigfd_f);
+    drop(ep);
     unsafe {
-        libc::close(wake_main);
-        libc::close(poller_wake);
         libc::close(timer_fd);
     }
     Ok(())
