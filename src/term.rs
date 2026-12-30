@@ -1,9 +1,20 @@
 //! terminal emulator: cell grid, bounded scrollback of 1000 lines, UTF-8, CSI/OSC handling, selection.
 //! The screen is a VecDeque of exactly `rows` rows; anything scrolled off the
-//! top moves into `hist`, which is capped at HISTORY rows oldest rows are
-//! dropped, so output volume doesnt costs RAM or redraw time
+//! top moves into `hist`. Scrollback rows are run-length encoded into one
+//! growable slab (`Vec<Run>`) instead of one `Vec<Cell>` allocation per row:
+//! a row costs its number of runs (8 bytes each), and since the scrollback is
+//! capped the slab is bounded. Rows evicted from the scrollback leave garbage
+//! runs behind, which `compact` reclaims once they dominate. Decoding into a
+//! per-Term scratch buffer happens only in `line()`, when a scrolled-back band
+//! is drawn or the selection is read.
+//!
+//! Rendering decides "did this band change" through per-row content versions
+//! instead of hashing every cell: any write to a row bumps its version from a
+//! global counter, so `Band::key` is O(1). Rows keep their version when they
+//! move (scrolling), so a band whose row was replaced always re-keys.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::font::{self, Canvas, Rect};
 
@@ -11,7 +22,9 @@ pub const HISTORY: usize = 1000;
 pub const MAX_COLS: usize = 500;
 pub const MAX_ROWS: usize = 300;
 const MAX_OSC: usize = 512 * 1024; // longest OSC (52 clipboard); longer ones are ignored
-const OSC_KEEP: usize = 4096; // parser buffer kept between sequences
+const OSC_KEEP: usize = 512; // parser buffer kept between sequences; titles fit in this
+// compaction kicks in when the evicted runs are a large share of the slab
+const COMPACT_MIN: u32 = 1024;
 
 // attribute bits
 pub const A_BOLD: u8 = 1;
@@ -19,6 +32,15 @@ pub const A_UNDER: u8 = 2;
 pub const A_REV: u8 = 4;
 pub const A_WIDE: u8 = 8;
 pub const A_CONT: u8 = 16;
+pub const A_BLINK: u8 = 32;
+pub const A_DIM: u8 = 64;
+pub const A_HIDDEN: u8 = 128;
+
+// line sizes (DECSWL / DECDWL / DECDHL)
+const L_SINGLE: u8 = 0;
+const L_WIDE: u8 = 1;
+const L_TOP: u8 = 2;
+const L_BOTTOM: u8 = 3;
 
 // colors 253/254 mean "terminal default"
 pub const DEF_FG: u8 = 253;
@@ -36,6 +58,18 @@ const M_MOUSE_DRAG: u32 = 128;
 const M_MOUSE_ANY: u32 = 256;
 const M_MOUSE_SGR: u32 = 512;
 const M_SYNC: u32 = 1024;
+const M_INSERT: u32 = 2048;
+const M_NEWLINE: u32 = 4096;
+const M_REVSCR: u32 = 8192;
+const M_VT52: u32 = 16384;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_heaps() {
+    unsafe { libc::malloc_trim(0) };
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_heaps() {}
 
 /// One screen cell, 6 bytes. The code point needs 21 bits, so it is stored in
 /// three bytes; with only byte fields there is no alignment padding.
@@ -63,21 +97,39 @@ impl Cell {
     pub const fn ch(self) -> u32 {
         u32::from_le_bytes([self.ch[0], self.ch[1], self.ch[2], 0])
     }
+}
 
-    #[inline]
-    fn bits(self) -> u64 {
-        u64::from_le_bytes([self.ch[0], self.ch[1], self.ch[2], self.fg, self.bg, self.at, 0, 0])
-    }
+/// A run of `count` identical cells: one entry of the scrollback slab.
+#[derive(Clone, Copy)]
+struct Run {
+    count: u16,
+    cell: Cell,
+}
+
+/// A scrollback row: a range of runs in the slab plus its flags. 16 bytes
+/// instead of a `Vec` header plus a separate allocation per row.
+#[derive(Clone, Copy)]
+struct HistRow {
+    first: u32,
+    runs: u32,
+    wrapped: bool,
+    size: u8,
+    ver: u32,  // content version, copied from the screen row
+    blink: bool,
 }
 
 pub struct Row {
     pub c: Vec<Cell>,
     pub wrapped: bool, // autowrap continued this line onto the next row
+    size: u8,          // L_*
+    ver: u32,          // content version; bumped by every write
+    blink: bool,       // some cell has A_BLINK (sticky: keys the blink phase in)
+    wide: bool,        // some cell is wide/continuation (sticky: disables the parser fast path)
 }
 
 impl Row {
     fn new(cols: usize, fg: u8, bg: u8) -> Row {
-        Row { c: vec![Cell::blank(fg, bg); cols], wrapped: false }
+        Row { c: vec![Cell::blank(fg, bg); cols], wrapped: false, size: L_SINGLE, ver: 0, blink: false, wide: false }
     }
 }
 
@@ -86,6 +138,10 @@ enum St {
     Ground,
     Esc,
     Esc2,
+    EscHash,
+    EscSkip, // other ESC + intermediate: swallow up to the final byte
+    Vt52Row,
+    Vt52Col,
     Csi,
     Osc,
     OscEsc,
@@ -93,14 +149,46 @@ enum St {
     StrEsc,
 }
 
+/// What DECSC (ESC 7) remembers.
+#[derive(Clone, Copy)]
+struct Saved {
+    x: usize,
+    y: usize,
+    fg: u8,
+    bg: u8,
+    at: u8,
+    origin: bool,
+    wrap_next: bool,
+    g0gfx: bool,
+    g1gfx: bool,
+    g1on: bool,
+}
+
+const SAVED_DEFAULT: Saved = Saved {
+    x: 0,
+    y: 0,
+    fg: DEF_FG,
+    bg: DEF_BG,
+    at: 0,
+    origin: false,
+    wrap_next: false,
+    g0gfx: false,
+    g1gfx: false,
+    g1on: false,
+};
+
 pub struct Term {
     pub cols: usize,
     pub rows: usize,
     lines: VecDeque<Row>,
-    hist: VecDeque<Row>,
+    hist: VecDeque<HistRow>,
+    slab: Vec<Run>,       // runs of every scrollback row, oldest first
+    dead: u32,            // runs at the front of the slab belonging to evicted rows
+    ctr: u32,             // source of fresh row content versions
+    scratch: Vec<Cell>,   // one decoded scrollback row, reused per read
     pub x: usize,
     pub y: usize,
-    saved: (usize, usize, u8, u8, u8),
+    saved: Saved,
     fg: u8,
     bg: u8,
     at: u8,
@@ -109,15 +197,24 @@ pub struct Term {
     modes: u32,
     tabs: Vec<bool>,
     pub view: usize, // rows scrolled back (0 = live screen)
+    /// Full-screen lines scrolled up since the last render. The renderer
+    /// blits the pane pixels instead of redrawing every band; consumed by
+    /// the draw code, which resets it to 0.
+    pub scrolled: i32,
+    /// The last column was just written; the cursor stays on it and wraps
+    /// only when the next character arrives (VT100 behaviour).
     wrap_next: bool,
+    last: u32,   // last printed character, for REP
+    vt52_row: u8, // row byte of a pending VT52 ESC Y
     pub sel: Option<((usize, usize), (usize, usize))>, // (anchor, head) as (col, line), lines counted from the oldest scrollback row
-    pub title: Option<String>,
+    pub title: Option<Arc<str>>, // shared, so hashing a tab title needs no allocation
     pub resp: Vec<u8>, // replies the app must write to the pty
     pub clip: Option<String>, // OSC 52 payload
     // parser
     st: St,
     params: [u32; 16],
     npar: usize,
+    subpar: u16, // bit i: params[i] followed a ':' rather than a ';'
     privq: u8,
     inter: u8,
     utf: u32,
@@ -142,9 +239,13 @@ impl Term {
             rows,
             lines,
             hist: VecDeque::with_capacity(64),
+            slab: Vec::new(),
+            dead: 0,
+            ctr: 1,
+            scratch: Vec::new(),
             x: 0,
             y: 0,
-            saved: (0, 0, DEF_FG, DEF_BG, 0),
+            saved: SAVED_DEFAULT,
             fg: DEF_FG,
             bg: DEF_BG,
             at: 0,
@@ -153,7 +254,10 @@ impl Term {
             modes: M_WRAP | M_CURSOR,
             tabs,
             view: 0,
+            scrolled: 0,
             wrap_next: false,
+            last: 0,
+            vt52_row: 0,
             sel: None,
             title: None,
             resp: Vec::new(),
@@ -161,6 +265,7 @@ impl Term {
             st: St::Ground,
             params: [0; 16],
             npar: 0,
+            subpar: 0,
             privq: 0,
             inter: 0,
             utf: 0,
@@ -177,37 +282,138 @@ impl Term {
 
     // input ------------------------------------------------------------
 
+    /// A fresh row-content version: band keys are versions, not cell hashes.
+    fn bump(&mut self) -> u32 {
+        let v = self.ctr;
+        self.ctr = self.ctr.wrapping_add(1);
+        v
+    }
+
     pub fn feed(&mut self, b: &[u8]) {
-        for &c in b {
-            self.step(c);
+        let mut i = 0;
+        while i < b.len() {
+            // plain printable runs in the ground state skip the per-byte state
+            // machine and the per-character wrap/insert/wide checks
+            if self.st == St::Ground && self.utfn == 0 && !self.wrap_next && self.modes & M_INSERT == 0 {
+                let mut j = i;
+                while j < b.len() && b[j].wrapping_sub(0x20) < 0x5f {
+                    j += 1;
+                }
+                if j - i >= 2 {
+                    let n = self.put_run(&b[i..j]);
+                    if n > 0 {
+                        i += n; // only what fit; the rest wraps via step()
+                        continue;
+                    }
+                }
+            }
+            self.step(b[i]);
+            i += 1;
+        }
+    }
+
+    /// Bulk-write a run of plain printable bytes; returns how many were
+    /// written (0 = the caller falls back to the per-character path). Most
+    /// conditions (ground state, no wrap pending, no insert mode) were checked
+    /// by the caller; rows that ever held a wide cell or a charset mapping
+    /// also fall back. Bytes past the line's end are left to the per-character
+    /// path, which wraps properly.
+    fn put_run(&mut self, bytes: &[u8]) -> usize {
+        let gfx = if self.g1on { self.g1gfx } else { self.g0gfx };
+        if gfx || self.lines[self.y].size != L_SINGLE || self.lines[self.y].wide {
+            return 0;
+        }
+        let width = self.cols;
+        if self.x >= width {
+            return 0; // a stale cursor past the margin is put()'s job to clamp
+        }
+        let n = bytes.len().min(width - self.x);
+        let v = self.bump();
+        let (fg, bg, at) = (self.fg, self.bg, self.at);
+        let blink = at & A_BLINK != 0;
+        let x = self.x;
+        {
+            let row = &mut self.lines[self.y];
+            for (k, &c) in bytes[..n].iter().enumerate() {
+                // Cell::new(u32::from(c), ..) without the per-character packing
+                row.c[x + k] = Cell { ch: [c, 0, 0], fg, bg, at };
+            }
+            row.ver = v;
+            if blink {
+                row.blink = true;
+            }
+        }
+        self.last = u32::from(bytes[n - 1]);
+        self.x += n;
+        if self.x >= width {
+            self.x = width - 1;
+            self.wrap_next = self.modes & M_WRAP != 0;
+        }
+        n
+    }
+
+    /// C0 controls. They act immediately, even in the middle of an ESC or CSI
+    /// sequence, which then carries on.
+    fn control(&mut self, c: u8) {
+        match c {
+            0x08 => {
+                self.x = self.x.saturating_sub(1);
+                self.wrap_next = false;
+            }
+            0x09 => self.tab_fwd(),
+            0x0a..=0x0c => {
+                if self.modes & M_NEWLINE != 0 {
+                    self.x = 0;
+                }
+                self.linefeed();
+            }
+            0x0d => {
+                self.x = 0;
+                self.wrap_next = false;
+            }
+            0x0e => self.g1on = true,
+            0x0f => self.g1on = false,
+            _ => {}
         }
     }
 
     fn step(&mut self, c: u8) {
-        match self.st {
-            St::Ground => match c {
+        let in_sequence = matches!(
+            self.st,
+            St::Esc | St::Esc2 | St::EscHash | St::EscSkip | St::Vt52Row | St::Vt52Col | St::Csi
+        );
+        if in_sequence && (c < 0x20 || c == 0x7f) {
+            match c {
                 0x1b => self.st = St::Esc,
-                0x08 => {
-                    self.x = self.x.saturating_sub(1);
-                    self.wrap_next = false;
+                0x18 | 0x1a => self.st = St::Ground, // CAN / SUB abort the sequence
+                _ => self.control(c),
+            }
+            return;
+        }
+        match self.st {
+            St::Ground => {
+                // printable ASCII and UTF-8 bytes first: the common case
+                if c >= 0x20 && c != 0x7f {
+                    self.print(c);
+                    return;
                 }
-                0x09 => self.tab_fwd(),
-                0x0a | 0x0b | 0x0c => self.linefeed(),
-                0x0d => {
-                    self.x = 0;
-                    self.wrap_next = false;
+                if c < 0x80 {
+                    self.utfn = 0; // an unfinished UTF-8 sequence is dropped
                 }
-                0x0e => self.g1on = true,
-                0x0f => self.g1on = false,
-                _ if c < 0x20 || c == 0x7f => {}
-                _ => self.print(c),
-            },
+                if c == 0x1b {
+                    self.st = St::Esc;
+                } else {
+                    self.control(c); // c < 0x20 or 0x7f
+                }
+            }
+            St::Esc if self.modes & M_VT52 != 0 => self.vt52(c),
             St::Esc => {
                 self.st = St::Ground;
                 match c {
                     b'[' => {
                         self.params = [0; 16];
                         self.npar = 0;
+                        self.subpar = 0;
                         self.privq = 0;
                         self.inter = 0;
                         self.st = St::Csi;
@@ -222,25 +428,22 @@ impl Term {
                         self.esc2 = c;
                         self.st = St::Esc2;
                     }
-                    b'7' => self.saved = (self.x, self.y, self.fg, self.bg, self.at),
+                    b'#' => self.st = St::EscHash,
+                    0x20..=0x2f => self.st = St::EscSkip,
+                    b'7' => self.save(),
                     b'8' => self.restore(),
                     b'D' => self.linefeed(),
                     b'E' => {
                         self.x = 0;
                         self.linefeed();
                     }
-                    b'M' => {
-                        if self.y == self.top {
-                            self.scroll_down(1);
-                        } else {
-                            self.y = self.y.saturating_sub(1);
-                        }
-                    }
+                    b'M' => self.reverse_linefeed(),
                     b'H' => {
                         if self.x < self.tabs.len() {
                             self.tabs[self.x] = true;
                         }
                     }
+                    b'Z' => self.resp.extend_from_slice(b"\x1b[?6c"),
                     b'c' => self.reset(),
                     _ => {}
                 }
@@ -254,19 +457,53 @@ impl Term {
                     self.g1gfx = gfx;
                 }
             }
+            St::EscHash => {
+                self.st = St::Ground;
+                match c {
+                    b'3' => self.set_line_size(L_TOP),
+                    b'4' => self.set_line_size(L_BOTTOM),
+                    b'5' => self.set_line_size(L_SINGLE),
+                    b'6' => self.set_line_size(L_WIDE),
+                    b'8' => self.alignment_test(),
+                    _ => {}
+                }
+            }
+            St::EscSkip => {
+                if !(0x20..=0x2f).contains(&c) {
+                    self.st = St::Ground;
+                }
+            }
+            St::Vt52Row => {
+                self.vt52_row = c;
+                self.st = St::Vt52Col;
+            }
+            St::Vt52Col => {
+                self.st = St::Ground;
+                // an out-of-range row leaves the row unchanged, a column is clamped
+                let row = usize::from(self.vt52_row.saturating_sub(32));
+                if row < self.rows {
+                    self.y = row;
+                }
+                self.x = usize::from(c.saturating_sub(32)).min(self.line_width() - 1);
+                self.wrap_next = false;
+            }
             St::Csi => match c {
                 b'0'..=b'9' => {
                     let p = self.npar.min(15);
                     self.params[p] = (self.params[p] * 10 + u32::from(c - b'0')).min(65535);
                 }
-                b';' | b':' => self.npar = (self.npar + 1).min(15),
+                b';' | b':' => {
+                    self.npar = (self.npar + 1).min(15);
+                    if c == b':' {
+                        self.subpar |= 1 << self.npar;
+                    }
+                }
                 b'?' | b'<' | b'=' | b'>' => self.privq = c,
                 0x20..=0x2f => self.inter = c,
                 0x40..=0x7e => {
                     self.st = St::Ground;
                     self.csi(c);
                 }
-                0x1b => self.st = St::Esc,
                 _ => {}
             },
             St::Osc => match c {
@@ -275,6 +512,7 @@ impl Term {
                     self.osc_done();
                 }
                 0x1b => self.st = St::OscEsc,
+                0x18 | 0x1a => self.st = St::Ground,
                 _ => {
                     if self.osc.len() < MAX_OSC {
                         self.osc.push(c);
@@ -286,6 +524,7 @@ impl Term {
             St::OscEsc => {
                 self.st = St::Ground;
                 if c != b'\\' {
+                    self.st = St::Esc;
                     self.step(c); // re-dispatch (ESC followed by something else)
                 } else {
                     self.osc_done();
@@ -304,6 +543,7 @@ impl Term {
 
     fn print(&mut self, c: u8) {
         if c < 0x80 {
+            self.utfn = 0; // an unfinished UTF-8 sequence is dropped
             self.put(u32::from(c));
             return;
         }
@@ -325,7 +565,9 @@ impl Term {
                 self.put(ch);
             }
         } else {
+            // truncated sequence: this byte may start the next one
             self.utfn = 0;
+            self.print(c);
         }
     }
 
@@ -334,6 +576,11 @@ impl Term {
         if gfx && (0x60..=0x7e).contains(&ch) {
             ch = dec_char(ch as u8);
         }
+        self.put_mapped(ch);
+    }
+
+    /// Write a character that has already been through the charset mapping.
+    fn put_mapped(&mut self, ch: u32) {
         let w = font::char_width(ch);
         if w == 0 {
             return;
@@ -341,49 +588,138 @@ impl Term {
         if self.wrap_next {
             self.wrap_next = false;
             self.soft_wrap();
-        } else if self.x >= self.cols {
-            if self.modes & M_WRAP != 0 {
-                self.soft_wrap();
-            } else {
-                self.x = self.cols - 1;
-            }
         }
-        if self.x + w > self.cols {
+        let mut width = self.line_width();
+        self.x = self.x.min(width - 1);
+        if self.x + w > width {
             if self.modes & M_WRAP != 0 {
                 self.soft_wrap();
+                width = self.line_width();
             } else {
-                self.x = self.cols - w;
+                self.x = width.saturating_sub(w);
             }
         }
         let at = self.at | if w == 2 { A_WIDE } else { 0 };
+        let v = self.bump();
         {
+            let x = self.x;
             let row = &mut self.lines[self.y];
-            if self.x + w >= self.cols {
+            if self.modes & M_INSERT != 0 && x + w <= width {
+                row.c[x..width].rotate_right(w);
+            }
+            if x + w >= width {
                 row.wrapped = false; // set again only if the text really continues
             }
-            row.c[self.x] = Cell::new(ch, self.fg, self.bg, at);
-            if w == 2 && self.x + 1 < self.cols {
-                row.c[self.x + 1] = Cell::new(b' ' as u32, self.fg, self.bg, at | A_CONT);
+            // overwriting one half of a wide character removes the other half
+            if x > 0 && row.c[x].at & A_CONT != 0 {
+                row.c[x - 1] = Cell::blank(self.fg, self.bg);
+            }
+            if row.c.get(x + w).is_some_and(|c| c.at & A_CONT != 0) {
+                row.c[x + w] = Cell::blank(self.fg, self.bg);
+            }
+            row.c[x] = Cell::new(ch, self.fg, self.bg, at);
+            if w == 2 && x + 1 < self.cols {
+                row.c[x + 1] = Cell::new(b' ' as u32, self.fg, self.bg, at | A_CONT);
+            }
+            row.ver = v;
+            if w == 2 {
+                row.wide = true; // no bulk fast path for this row any more
+            }
+            if at & A_BLINK != 0 {
+                row.blink = true;
             }
         }
+        self.last = ch;
         self.x += w;
-        if self.x >= self.cols {
-            if self.modes & M_WRAP != 0 {
-                self.wrap_next = true;
-                self.x = self.cols;
-            } else {
-                self.x = self.cols - 1;
+        if self.x >= width {
+            self.x = width - 1;
+            self.wrap_next = self.modes & M_WRAP != 0;
+        }
+    }
+
+    /// Usable columns of the cursor line: double-width lines hold half.
+    fn line_width(&self) -> usize {
+        if self.lines[self.y].size == L_SINGLE { self.cols } else { (self.cols / 2).max(1) }
+    }
+
+    /// Whether line `y` (counted like a selection) is drawn double width.
+    pub fn is_double(&self, y: usize) -> bool {
+        let size = match y.checked_sub(self.hist.len()) {
+            Some(screen) => self.lines.get(screen).map(|r| r.size),
+            None => self.hist.get(y).map(|r| r.size),
+        };
+        size.is_some_and(|s| s != L_SINGLE)
+    }
+
+    fn set_line_size(&mut self, size: u8) {
+        self.lines[self.y].size = size;
+        self.x = self.x.min(self.line_width() - 1);
+        self.wrap_next = false;
+    }
+
+    /// DECALN: fill the screen with 'E' to check its geometry.
+    fn alignment_test(&mut self) {
+        let v = self.bump();
+        for row in &mut self.lines {
+            row.c.fill(Cell::new(b'E' as u32, DEF_FG, DEF_BG, 0));
+            row.wrapped = false;
+            row.size = L_SINGLE;
+            row.ver = v;
+            row.blink = false;
+            row.wide = false;
+        }
+        self.top = 0;
+        self.bot = self.rows - 1;
+        self.x = 0;
+        self.y = 0;
+        self.wrap_next = false;
+    }
+
+    fn vt52(&mut self, c: u8) {
+        self.st = St::Ground;
+        match c {
+            b'A' => self.y = self.y.saturating_sub(1),
+            b'B' => self.y = (self.y + 1).min(self.rows - 1),
+            b'C' => self.x = (self.x + 1).min(self.line_width() - 1),
+            b'D' => self.x = self.x.saturating_sub(1),
+            b'F' => self.g0gfx = true,
+            b'G' => self.g0gfx = false,
+            b'H' => (self.x, self.y) = (0, 0),
+            b'I' => self.reverse_linefeed(),
+            b'J' => {
+                self.el(self.x, self.cols);
+                for y in self.y + 1..self.rows {
+                    self.erase_line(y);
+                }
             }
+            b'K' => self.el(self.x, self.cols),
+            b'Y' => self.st = St::Vt52Row,
+            b'Z' => self.resp.extend_from_slice(b"\x1b/Z"),
+            b'<' => self.modes.set_bit(M_VT52, false),
+            _ => {}
+        }
+        if matches!(c, b'A' | b'B' | b'C' | b'D' | b'H') {
+            self.wrap_next = false;
+        }
+    }
+
+    fn reverse_linefeed(&mut self) {
+        self.wrap_next = false;
+        if self.y == self.top {
+            self.scroll_down(1);
+        } else {
+            self.y = self.y.saturating_sub(1);
         }
     }
 
     fn tab_fwd(&mut self) {
         self.wrap_next = false;
+        let last = self.line_width() - 1;
         let mut nx = self.x + 1;
-        while nx < self.cols - 1 && !self.tabs.get(nx).copied().unwrap_or(false) {
+        while nx < last && !self.tabs.get(nx).copied().unwrap_or(false) {
             nx += 1;
         }
-        self.x = nx.min(self.cols - 1);
+        self.x = nx.min(last);
     }
 
     fn tab_back(&mut self, n: usize) {
@@ -412,53 +748,94 @@ impl Term {
         }
     }
 
-    /// Scrollback rows are stored without trailing blanks to save memory. Once
-    /// the scrollback is full, the dropped row's allocation holds the new one.
+    /// A scrolled-off row, RLE-encoded into the slab in one pass: identical
+    /// cells merge into runs, so the memory cost is the number of runs, not of
+    /// cells; an unwrapped row's trailing blank run is dropped outright
+    /// (decoding pads with blanks). Once the scrollback is full, the evicted
+    /// row's runs stay behind as garbage until `compact` reclaims them.
     fn push_hist(&mut self, r: &Row) {
-        let used = if r.wrapped { r.c.len() } else { used_len(&r.c) };
-        let mut cells = Vec::new();
-        if self.hist.len() >= HISTORY {
-            if let Some(old) = self.hist.pop_front() {
-                cells = old.c;
+        let first = self.slab.len() as u32;
+        let cells = &r.c;
+        let mut i = 0;
+        while i < cells.len() {
+            let cell = cells[i];
+            let mut n = 1;
+            while i + n < cells.len() && cells[i + n] == cell && n < u16::MAX as usize {
+                n += 1;
             }
+            self.slab.push(Run { count: n as u16, cell });
+            i += n;
+        }
+        if !r.wrapped && self.slab.len() > first as usize {
+            let last = self.slab.len() - 1;
+            if is_blank(&self.slab[last].cell) {
+                self.slab.truncate(last); // the row's padding, not content
+            }
+        }
+        if self.hist.len() >= HISTORY
+            && let Some(h) = self.hist.pop_front()
+        {
+            self.dead += h.runs;
             // keep the selection on the same text
             if let Some((a, b)) = &mut self.sel {
                 a.1 = a.1.saturating_sub(1);
                 b.1 = b.1.saturating_sub(1);
             }
         }
-        // reuse only a reasonable fit, so short lines do not pin wide buffers
-        if cells.capacity() < used || cells.capacity() > used * 2 + 16 {
-            cells = Vec::with_capacity(used);
+        self.hist.push_back(HistRow {
+            first,
+            runs: self.slab.len() as u32 - first,
+            wrapped: r.wrapped,
+            size: r.size,
+            ver: r.ver,   // the content version travels with the row
+            blink: r.blink,
+        });
+        if self.dead > 0 && (self.dead * 2 > self.slab.len() as u32 || self.dead > COMPACT_MIN * 4) {
+            self.compact();
         }
-        cells.clear();
-        cells.extend_from_slice(&r.c[..used]);
-        self.hist.push_back(Row { c: cells, wrapped: r.wrapped });
     }
 
-    fn clear_row(&self, r: &mut Row) {
-        r.c.clear();
-        r.c.resize(self.cols, Cell::blank(self.fg, self.bg));
+    /// Rewrite the slab so it holds exactly the runs the rows reference: the
+    /// garbage of evicted rows goes away, and unwrapped rows lose their
+    /// trailing blank runs (the compressed form of `used_len` truncation).
+    fn compact(&mut self) {
+        compact_slab(&mut self.hist, &mut self.slab);
+        self.dead = 0;
+    }
+
+    fn clear_row(&self, v: u32, r: &mut Row) {
+        r.c.fill(Cell::blank(self.fg, self.bg)); // len is already `cols`
         r.wrapped = false;
+        r.size = L_SINGLE;
+        r.ver = v;
+        r.blink = false;
+        r.wide = false;
     }
 
     /// Take the row at `from`, blank it and put it back at `to`.
     fn move_blank_row(&mut self, from: usize, to: usize) {
         let Some(mut r) = self.lines.remove(from) else { return };
-        self.clear_row(&mut r);
+        let v = self.bump();
+        self.clear_row(v, &mut r);
         self.lines.insert(to.min(self.lines.len()), r);
     }
 
     fn scroll_up(&mut self, n: usize) {
         let n = n.min(self.bot - self.top + 1);
         let full = self.top == 0 && self.bot + 1 == self.rows;
+        if full {
+            // whole-screen scroll: the renderer blits the pixels up instead of
+            // redrawing every band, so tell it how far the content moved
+            self.scrolled = self.scrolled.saturating_add(n as i32).min(i32::MAX / 2);
+        }
         for _ in 0..n {
             let removed = if full { self.lines.pop_front() } else { self.lines.remove(self.top) };
             let Some(mut r) = removed else { break };
             if self.top == 0 && self.modes & M_ALT == 0 {
                 self.push_hist(&r);
             }
-            self.clear_row(&mut r);
+            let v = self.bump();
+            self.clear_row(v, &mut r);
             if full {
                 self.lines.push_back(r);
             } else {
@@ -474,35 +851,58 @@ impl Term {
         }
     }
 
-    fn restore(&mut self) {
-        let (x, y, fg, bg, at) = self.saved;
-        self.x = x.min(self.cols - 1);
-        self.y = y.min(self.rows - 1);
-        self.fg = fg;
-        self.bg = bg;
-        self.at = at;
-        self.wrap_next = false;
+    fn save(&mut self) {
+        self.saved = Saved {
+            x: self.x,
+            y: self.y,
+            fg: self.fg,
+            bg: self.bg,
+            at: self.at,
+            origin: self.modes & M_ORIGIN != 0,
+            wrap_next: self.wrap_next,
+            g0gfx: self.g0gfx,
+            g1gfx: self.g1gfx,
+            g1on: self.g1on,
+        };
     }
 
+    fn restore(&mut self) {
+        let s = self.saved;
+        self.x = s.x.min(self.cols - 1);
+        self.y = s.y.min(self.rows - 1);
+        (self.fg, self.bg, self.at) = (s.fg, s.bg, s.at);
+        (self.g0gfx, self.g1gfx, self.g1on) = (s.g0gfx, s.g1gfx, s.g1on);
+        self.modes.set_bit(M_ORIGIN, s.origin);
+        self.wrap_next = s.wrap_next && self.x + 1 == self.line_width();
+    }
+
+    /// RIS: back to the power-on state (scrollback is kept).
     fn reset(&mut self) {
+        if self.modes & M_ALT != 0 {
+            self.alt_screen(false);
+        }
         for row in &mut self.lines {
             *row = Row::new(self.cols, DEF_FG, DEF_BG);
         }
         self.x = 0;
         self.y = 0;
-        self.fg = DEF_FG;
-        self.bg = DEF_BG;
-        self.at = 0;
-        self.saved = (0, 0, DEF_FG, DEF_BG, 0);
+        self.tabs = (0..self.cols).map(|i| i % 8 == 0).collect();
+        self.sel = None;
+        self.scrolled = 0;
+        self.soft_reset();
+        self.modes = M_WRAP | M_CURSOR;
+    }
+
+    /// DECSTR: reset modes and attributes without touching the screen.
+    fn soft_reset(&mut self) {
+        self.modes &= !(M_INSERT | M_NEWLINE | M_ORIGIN | M_APPCUR | M_REVSCR | M_VT52);
+        self.modes |= M_WRAP | M_CURSOR;
+        (self.fg, self.bg, self.at) = (DEF_FG, DEF_BG, 0);
+        (self.g0gfx, self.g1gfx, self.g1on) = (false, false, false);
+        self.saved = SAVED_DEFAULT;
         self.top = 0;
         self.bot = self.rows - 1;
-        self.modes = M_WRAP | M_CURSOR;
-        self.tabs = (0..self.cols).map(|i| i % 8 == 0).collect();
         self.wrap_next = false;
-        self.sel = None;
-        self.g0gfx = false;
-        self.g1gfx = false;
-        self.g1on = false;
     }
 
     // CSI ---------------------------------------------------------------
@@ -518,8 +918,9 @@ impl Term {
         // honour the prefixed forms implemented here and ignore all others.
         let known = match (self.privq, self.inter) {
             (0, 0) => true,
-            (b'?', 0) => matches!(f, b'h' | b'l' | b'J' | b'K'),
+            (b'?', 0) => matches!(f, b'h' | b'l' | b'J' | b'K' | b'n'),
             (b'>', 0) => f == b'c',
+            (0, b'!') => f == b'p',
             _ => false,
         };
         if !known {
@@ -527,12 +928,16 @@ impl Term {
         }
         match f {
             b'@' => {
-                let n = self.par(0, 1).min(self.cols - self.x);
+                let width = self.line_width();
+                let n = self.par(0, 1).min(width - self.x);
+                self.wrap_next = false;
+                let v = self.bump();
                 let row = &mut self.lines[self.y];
-                let tail = &mut row.c[self.x..];
+                let tail = &mut row.c[self.x..width];
                 if n > 0 {
                     tail.rotate_right(n);
                     tail[..n].fill(Cell::blank(self.fg, self.bg));
+                    row.ver = v;
                 }
             }
             b'A' => {
@@ -554,7 +959,7 @@ impl Term {
                 self.wrap_next = false;
             }
             b'C' => {
-                self.x = (self.x + self.par(0, 1)).min(self.cols - 1);
+                self.x = (self.x + self.par(0, 1)).min(self.line_width() - 1);
                 self.wrap_next = false;
             }
             b'D' => {
@@ -562,58 +967,66 @@ impl Term {
                 self.wrap_next = false;
             }
             b'E' => {
-                self.y = (self.y + self.par(0, 1)).min(self.rows - 1);
+                let last = if self.y <= self.bot { self.bot } else { self.rows - 1 };
+                self.y = (self.y + self.par(0, 1)).min(last);
                 self.x = 0;
+                self.wrap_next = false;
             }
             b'F' => {
-                self.y = self.y.saturating_sub(self.par(0, 1));
+                let first = if self.y >= self.top { self.top } else { 0 };
+                self.y = self.y.saturating_sub(self.par(0, 1)).max(first);
                 self.x = 0;
+                self.wrap_next = false;
             }
             b'G' | b'`' => {
                 self.x = (self.par(0, 1) - 1).min(self.cols - 1);
                 self.wrap_next = false;
             }
             b'H' | b'f' => {
-                let mut r = self.par(0, 1) - 1;
-                let c = self.par(1, 1) - 1;
-                if self.modes & M_ORIGIN != 0 {
-                    r += self.top;
-                }
-                self.y = r.min(self.rows - 1);
-                self.x = c.min(self.cols - 1);
-                self.wrap_next = false;
+                self.goto_row(self.par(0, 1) - 1);
+                self.x = (self.par(1, 1) - 1).min(self.line_width() - 1);
             }
             b'I' => for _ in 0..self.par(0, 1) { self.tab_fwd(); },
             b'Z' => self.tab_back(self.par(0, 1)),
             b'J' => {
-                let m = self.par(0, 0);
-                match m {
+                self.wrap_next = false;
+                match self.par(0, 0) {
                     0 => {
-                        self.el(self.x, self.cols);
+                        if self.x == 0 {
+                            self.erase_line(self.y);
+                        } else {
+                            self.el(self.x, self.cols);
+                        }
                         for y in self.y + 1..self.rows {
-                            self.erase_row(y, 0, self.cols);
+                            self.erase_line(y);
                         }
                     }
                     1 => {
                         for y in 0..self.y {
-                            self.erase_row(y, 0, self.cols);
+                            self.erase_line(y);
                         }
                         self.el(0, self.x + 1);
                     }
-                    _ => {
-                        if m == 3 {
-                            self.hist.clear();
-                            self.hist.shrink_to_fit();
-                            self.view = 0;
-                            self.sel = None;
-                        }
+                    2 => {
                         for y in 0..self.rows {
-                            self.erase_row(y, 0, self.cols);
+                            self.erase_line(y);
                         }
                     }
+                    3 => {
+                        // scrollback only, as in xterm
+                        self.hist.clear();
+                        self.slab.clear();
+                        self.slab.shrink_to_fit();
+                        self.dead = 0;
+                        self.view = 0;
+                        self.sel = None;
+                        trim_heaps();
+                    }
+                    _ => {}
                 }
             }
             b'K' => {
+                self.wrap_next = false;
                 let m = self.par(0, 0);
                 match m {
                     0 => self.el(self.x, self.cols),
@@ -626,6 +1039,8 @@ impl Term {
                     for _ in 0..self.par(0, 1).min(self.bot - self.y + 1) {
                         self.move_blank_row(self.bot, self.y);
                     }
+                    self.x = 0;
+                    self.wrap_next = false;
                 }
             }
             b'M' => {
@@ -633,33 +1048,48 @@ impl Term {
                     for _ in 0..self.par(0, 1).min(self.bot - self.y + 1) {
                         self.move_blank_row(self.y, self.bot);
                     }
+                    self.x = 0;
+                    self.wrap_next = false;
                 }
             }
             b'P' => {
-                let n = self.par(0, 1).min(self.cols - self.x);
-                let row = &mut self.lines[self.y];
-                row.c.drain(self.x..self.x + n);
-                while row.c.len() < self.cols {
-                    row.c.push(Cell::blank(self.fg, self.bg));
-                }
+                let width = self.line_width();
+                let n = self.par(0, 1).min(width - self.x);
+                self.wrap_next = false;
+                let v = self.bump();
+                let tail = &mut self.lines[self.y].c[self.x..width];
+                tail.rotate_left(n);
+                let keep = tail.len() - n;
+                tail[keep..].fill(Cell::blank(self.fg, self.bg));
+                self.lines[self.y].ver = v;
             }
             b'S' => self.scroll_up(self.par(0, 1)),
             b'T' => self.scroll_down(self.par(0, 1)),
             b'X' => {
                 let n = self.par(0, 1).min(self.cols - self.x);
                 self.el(self.x, self.x + n);
-            }
-            b'd' => {
-                let mut r = self.par(0, 1) - 1;
-                if self.modes & M_ORIGIN != 0 {
-                    r += self.top;
-                }
-                self.y = r.min(self.rows - 1);
                 self.wrap_next = false;
             }
+            b'b' => {
+                if self.last != 0 {
+                    for _ in 0..self.par(0, 1).min(self.cols * self.rows) {
+                        self.put_mapped(self.last);
+                    }
+                }
+            }
+            b'g' => match self.par(0, 0) {
+                0 => {
+                    if let Some(t) = self.tabs.get_mut(self.x) {
+                        *t = false;
+                    }
+                }
+                3 => self.tabs.fill(false),
+                _ => {}
+            },
+            b'd' => self.goto_row(self.par(0, 1) - 1),
             b'r' => {
                 let t = self.par(0, 1) - 1;
-                let b = self.par(1, 0).saturating_sub(1).min(self.rows - 1);
+                let b = (self.par(1, self.rows as u32) - 1).min(self.rows - 1);
                 if t < b {
                     self.top = t;
                     self.bot = b;
@@ -667,24 +1097,38 @@ impl Term {
                     self.x = 0;
                 }
             }
-            b's' => self.saved = (self.x, self.y, self.fg, self.bg, self.at),
+            b's' => self.save(),
             b'u' => self.restore(),
             b'm' => self.sgr(),
             b'h' | b'l' => self.sm_rm(f),
             b'n' => match self.par(0, 0) {
-                5 => self.resp.extend_from_slice(b"\x1b[0n"),
-                6 => self
-                    .resp
-                    .extend_from_slice(format!("\x1b[{};{}R", self.y + 1, self.x + 1).as_bytes()),
+                5 if self.privq == 0 => self.resp.extend_from_slice(b"\x1b[0n"),
+                6 => {
+                    // in origin mode the row is relative to the scroll region
+                    let top = if self.modes & M_ORIGIN != 0 { self.top } else { 0 };
+                    let q = if self.privq == b'?' { "?" } else { "" };
+                    let r = format!("\x1b[{q}{};{}R", self.y.saturating_sub(top) + 1, self.x + 1);
+                    self.resp.extend_from_slice(r.as_bytes());
+                }
                 _ => {}
             },
             b'c' => {
-                if self.privq == b'>' {
+                if self.par(0, 0) != 0 {
+                } else if self.privq == b'>' {
                     self.resp.extend_from_slice(b"\x1b[>0;0;0c");
                 } else {
                     self.resp.extend_from_slice(b"\x1b[?6c");
                 }
+            },
+            // DECREQTPARM: no parity, 8 bits, 38400 baud
+            b'x' => {
+                let p = self.par(0, 0);
+                if p <= 1 {
+                    let r = format!("\x1b[{};1;1;128;128;1;0x", p + 2);
+                    self.resp.extend_from_slice(r.as_bytes());
+                }
             }
+            b'p' if self.inter == b'!' => self.soft_reset(),
             b't' => {
                 if self.par(0, 0) == 18 {
                     self.resp.extend_from_slice(
@@ -696,7 +1140,26 @@ impl Term {
         }
     }
 
+    /// Move to screen row `r` (0-based), which is relative to and confined to
+    /// the scroll region in origin mode.
+    fn goto_row(&mut self, r: usize) {
+        self.y = if self.modes & M_ORIGIN != 0 {
+            (self.top + r).min(self.bot)
+        } else {
+            r.min(self.rows - 1)
+        };
+        self.x = self.x.min(self.line_width() - 1);
+        self.wrap_next = false;
+    }
+
+    /// Erase a whole line, which also makes it single width again.
+    fn erase_line(&mut self, y: usize) {
+        self.erase_row(y, 0, self.cols);
+        self.lines[y].size = L_SINGLE;
+    }
+
     fn erase_row(&mut self, y: usize, x0: usize, x1: usize) {
+        let v = self.bump();
         let row = &mut self.lines[y];
         if x1 >= self.cols {
             row.wrapped = false;
@@ -704,6 +1167,7 @@ impl Term {
         for cell in &mut row.c[x0.min(self.cols)..x1.min(self.cols)] {
             *cell = Cell::blank(self.fg, self.bg);
         }
+        row.ver = v;
     }
 
     fn el(&mut self, x0: usize, x1: usize) {
@@ -712,20 +1176,41 @@ impl Term {
     }
 
     fn sm_rm(&mut self, f: u8) {
+        let on = f == b'h';
+        if self.privq == 0 {
+            for i in 0..=self.npar.min(15) {
+                match self.params[i] {
+                    4 => self.modes.set_bit(M_INSERT, on),
+                    20 => self.modes.set_bit(M_NEWLINE, on),
+                    _ => {}
+                }
+            }
+            return;
+        }
         if self.privq != b'?' {
             return;
         }
-        let on = f == b'h';
         for i in 0..=self.npar.min(15) {
             match self.params[i] {
                 1 => self.modes.set_bit(M_APPCUR, on),
+                2 if !on => {
+                    self.modes.set_bit(M_VT52, true);
+                    (self.g0gfx, self.g1gfx, self.g1on) = (false, false, false);
+                }
+                5 => self.modes.set_bit(M_REVSCR, on),
                 6 => {
                     self.modes.set_bit(M_ORIGIN, on);
                     self.y = if on { self.top } else { 0 };
                     self.x = 0;
+                    self.wrap_next = false;
                 }
-                7 => self.modes.set_bit(M_WRAP, on),
+                7 => {
+                    self.modes.set_bit(M_WRAP, on);
+                    self.wrap_next &= on;
+                }
                 25 => self.modes.set_bit(M_CURSOR, on),
+                1048 if on => self.save(),
+                1048 => self.restore(),
                 47 | 1047 | 1049 => self.alt_screen(on),
                 2004 => self.modes.set_bit(M_BRACKET, on),
                 1000 => self.set_mouse(M_MOUSE_BTN, on),
@@ -770,6 +1255,7 @@ impl Term {
 
     fn alt_screen(&mut self, on: bool) {
         self.sel = None;
+        self.scrolled = 0; // the swapped-in screen is fresh content
         if on {
             if self.modes & M_ALT == 0 {
                 self.alt = Some((
@@ -785,6 +1271,7 @@ impl Term {
                 ));
                 self.x = 0;
                 self.y = 0;
+                self.wrap_next = false;
             }
         } else if let Some((l, x, y, fg, bg, at)) = self.alt.take() {
             self.lines = l;
@@ -793,6 +1280,7 @@ impl Term {
             self.fg = fg;
             self.bg = bg;
             self.at = at;
+            self.wrap_next = false;
         }
         self.modes.set_bit(M_ALT, on);
     }
@@ -807,6 +1295,35 @@ impl Term {
         let mut i = 0;
         while i <= self.npar && i < 16 {
             let v = self.params[i];
+            // ':' sub-parameters belong to this one value
+            let mut subs = 0;
+            while i + subs < self.npar && i + subs + 1 < 16 && self.subpar & (1 << (i + subs + 1)) != 0 {
+                subs += 1;
+            }
+            if subs > 0 {
+                let p = &self.params[i + 1..=i + subs];
+                match v {
+                    4 if p[0] == 0 => self.at &= !A_UNDER,
+                    4 => self.at |= A_UNDER,
+                    38 | 48 => {
+                        let col = match p {
+                            [5, n, ..] => Some((*n).min(255) as u8),
+                            // an optional colour space id precedes r:g:b
+                            [2, .., r, g, b] => {
+                                let q = |v: u32| v.min(255) as u8;
+                                Some(font::quantize(q(*r), q(*g), q(*b)))
+                            }
+                            _ => None,
+                        };
+                        if let Some(col) = col {
+                            self.set_color(v == 38, col);
+                        }
+                    }
+                    _ => {}
+                }
+                i += subs + 1;
+                continue;
+            }
             match v {
                 0 => {
                     self.fg = DEF_FG;
@@ -814,11 +1331,16 @@ impl Term {
                     self.at = 0;
                 }
                 1 => self.at |= A_BOLD,
-                4 => self.at |= A_UNDER,
+                2 => self.at |= A_DIM,
+                4 | 21 => self.at |= A_UNDER,
+                5 | 6 => self.at |= A_BLINK,
                 7 => self.at |= A_REV,
-                22 => self.at &= !A_BOLD,
+                8 => self.at |= A_HIDDEN,
+                22 => self.at &= !(A_BOLD | A_DIM),
                 24 => self.at &= !A_UNDER,
+                25 => self.at &= !A_BLINK,
                 27 => self.at &= !A_REV,
+                28 => self.at &= !A_HIDDEN,
                 30..=37 => self.fg = (v - 30) as u8,
                 39 => self.fg = DEF_FG,
                 40..=47 => self.bg = (v - 40) as u8,
@@ -849,11 +1371,7 @@ impl Term {
                     };
                     if used > 0 {
                         i += used;
-                        if v == 38 {
-                            self.fg = col;
-                        } else {
-                            self.bg = col;
-                        }
+                        self.set_color(v == 38, col);
                     }
                 }
                 _ => {}
@@ -862,13 +1380,25 @@ impl Term {
         }
     }
 
+    /// Set a 256-colour index. 253 and 254 double as the "default colour"
+    /// markers, so those two greys are swapped for their neighbours.
+    fn set_color(&mut self, fg: bool, col: u8) {
+        if fg {
+            self.fg = if col == DEF_FG { 254 } else { col };
+        } else {
+            self.bg = if col == DEF_BG { 255 } else { col };
+        }
+    }
+
     fn osc_done(&mut self) {
         if !self.osc_overflow {
             self.run_osc();
         }
-        // keep a small buffer for the next title; release a large payload
+        // keep a small buffer for the next title (512 B is plenty for those);
+        // release a big OSC 52 payload back to the allocator
         if self.osc.capacity() > OSC_KEEP {
             self.osc = Vec::new();
+            trim_heaps();
         } else {
             self.osc.clear();
         }
@@ -883,7 +1413,7 @@ impl Term {
             0 | 2 => {
                 let t = rest.trim_end();
                 if !t.is_empty() {
-                    self.title = Some(t.to_string());
+                    self.title = Some(Arc::from(t));
                 }
             }
             52 => {
@@ -896,8 +1426,9 @@ impl Term {
                     }
                 }
             }
-            10 => self.resp.extend_from_slice(b"\x1b]10;rgb:e8/e8/ee\x07"),
-            11 => self.resp.extend_from_slice(b"\x1b]11;rgb:00/00/00\x07"),
+            // only a query ("?") gets an answer, never a request to set a colour
+            10 if rest == "?" => self.resp.extend_from_slice(b"\x1b]10;rgb:e8/e8/ee\x07"),
+            11 if rest == "?" => self.resp.extend_from_slice(b"\x1b]11;rgb:00/00/00\x07"),
             _ => {}
         }
     }
@@ -919,11 +1450,13 @@ impl Term {
         if let Some((saved, sx, sy, ..)) = &mut self.alt {
             // Full-screen apps repaint themselves, so the alternate screen is
             // only cropped/padded. The shell screen behind it is re-wrapped.
-            let mut rows: Vec<Row> = self.hist.drain(..).collect();
-            let cursor = (*sx, rows.len() + *sy);
-            rows.extend(saved.drain(..));
-            let r = reflow(rows, cursor, false, nc, nr);
+            let hist = std::mem::take(&mut self.hist);
+            let slab = std::mem::take(&mut self.slab);
+            let cursor = (*sx, hist.len() + *sy);
+            let r = reflow(hist, slab, std::mem::take(saved), cursor, false, nc, nr);
             self.hist = r.hist;
+            self.slab = r.slab;
+            self.dead = 0;
             *saved = r.lines;
             (*sx, *sy) = (r.x.min(nc - 1), r.y);
 
@@ -939,16 +1472,30 @@ impl Term {
             self.y = self.y.min(nr - 1);
             self.wrap_next = false;
         } else {
-            let mut rows: Vec<Row> = self.hist.drain(..).collect();
-            let cursor = (self.x, rows.len() + self.y);
-            rows.extend(self.lines.drain(..));
-            let r = reflow(rows, cursor, self.wrap_next, nc, nr);
+            let hist = std::mem::take(&mut self.hist);
+            let slab = std::mem::take(&mut self.slab);
+            let cursor = (self.x + usize::from(self.wrap_next), hist.len() + self.y);
+            let r = reflow(hist, slab, std::mem::take(&mut self.lines), cursor, self.wrap_next, nc, nr);
             self.hist = r.hist;
+            self.slab = r.slab;
+            self.dead = 0;
             self.lines = r.lines;
-            self.x = r.x;
+            self.x = r.x.min(nc - 1);
             self.y = r.y;
-            self.wrap_next = r.x == nc;
+            self.wrap_next = r.x >= nc;
         }
+
+        // the re-wrapped rows are all new content as far as the keys care
+        let mut v = self.ctr;
+        for row in &mut self.lines {
+            row.ver = v;
+            v = v.wrapping_add(1);
+        }
+        for h in &mut self.hist {
+            h.ver = v;
+            v = v.wrapping_add(1);
+        }
+        self.ctr = v;
 
         self.cols = nc;
         self.rows = nr;
@@ -956,6 +1503,8 @@ impl Term {
         self.bot = nr - 1;
         self.sel = None;
         self.view = self.view.min(self.hist.len());
+        self.scrolled = 0; // reflowed rows are new content, not a pixel shift
+        self.scratch.clear();
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -984,6 +1533,14 @@ impl Term {
         self.modes & M_APPCUR != 0
     }
 
+    pub fn vt52_mode(&self) -> bool {
+        self.modes & M_VT52 != 0
+    }
+
+    pub fn newline_mode(&self) -> bool {
+        self.modes & M_NEWLINE != 0
+    }
+
     pub fn cursor_visible(&self) -> bool {
         self.modes & M_CURSOR != 0
     }
@@ -995,10 +1552,22 @@ impl Term {
         self.hist.len() - self.view.min(self.hist.len()) + vis.min(self.rows - 1)
     }
 
-    fn line(&self, y: usize) -> Option<&Row> {
+    /// One line, decoded on demand. A scrollback row is materialised into the
+    /// per-Term scratch buffer (no per-row allocation); a screen row is
+    /// borrowed directly. Hold the result only as long as needed: it keeps
+    /// the term borrowed.
+    fn line(&mut self, y: usize) -> Option<Line<'_>> {
         match y.checked_sub(self.hist.len()) {
-            Some(screen) => self.lines.get(screen),
-            None => self.hist.get(y),
+            Some(screen) => self
+                .lines
+                .get(screen)
+                .map(|r| Line { cells: &r.c, size: r.size, wrapped: r.wrapped, ver: r.ver, blink: r.blink }),
+            None => {
+                let h = *self.hist.get(y)?;
+                self.scratch.clear();
+                decode_runs(&self.slab, &h, &mut self.scratch);
+                Some(Line { cells: &self.scratch, size: h.size, wrapped: h.wrapped, ver: h.ver, blink: h.blink })
+            }
         }
     }
 
@@ -1027,21 +1596,26 @@ impl Term {
     pub fn sel_word(&mut self, x: usize, y: usize) {
         let (x, y) = self.clamp_pos(x, y);
         let is_word = |c: Cell| !(c.ch() == b' ' as u32 || c.ch() == 0);
-        let Some(row) = self.line(y) else { return };
-        let word_at = |i: usize| row.c.get(i).copied().is_some_and(is_word);
-        if !word_at(x) {
-            self.sel_begin(x, y);
-            return;
+        let cols = self.cols;
+        let span = self.line(y).map(|l| {
+            let word_at = |i: usize| l.cells.get(i).copied().is_some_and(is_word);
+            if !word_at(x) {
+                (x, x)
+            } else {
+                let mut x0 = x;
+                let mut x1 = x;
+                while x0 > 0 && word_at(x0 - 1) {
+                    x0 -= 1;
+                }
+                while x1 + 1 < cols && word_at(x1 + 1) {
+                    x1 += 1;
+                }
+                (x0, x1)
+            }
+        });
+        if let Some((x0, x1)) = span {
+            self.sel = Some(((x0, y), (x1, y)));
         }
-        let mut x0 = x;
-        let mut x1 = x;
-        while x0 > 0 && word_at(x0 - 1) {
-            x0 -= 1;
-        }
-        while x1 + 1 < self.cols && word_at(x1 + 1) {
-            x1 += 1;
-        }
-        self.sel = Some(((x0, y), (x1, y)));
     }
 
     fn sel_sorted(&self) -> Option<((usize, usize), (usize, usize))> {
@@ -1056,15 +1630,17 @@ impl Term {
     /// Selected text. Soft-wrapped rows are joined, padding at the end of a
     /// line is dropped and no newline is added after the last line, so pasting
     /// a copied command does not run it.
-    pub fn sel_text(&self) -> Option<String> {
+    pub fn sel_text(&mut self) -> Option<String> {
         let ((ax, ay), (bx, by)) = self.sel_sorted()?;
+        let cols = self.cols;
         let mut s = String::new();
         for y in ay..=by {
-            let row = self.line(y)?;
+            let l = self.line(y)?;
             let x0 = if y == ay { ax } else { 0 };
-            let x1 = (if y == by { bx } else { self.cols - 1 }).min(self.cols - 1);
+            let width = if l.size == L_SINGLE { cols } else { (cols / 2).max(1) };
+            let x1 = (if y == by { bx } else { cols - 1 }).min(width - 1);
             for x in x0..=x1 {
-                let cell = row.c.get(x).copied().unwrap_or(Cell::blank(DEF_FG, DEF_BG));
+                let cell = l.cells.get(x).copied().unwrap_or(Cell::blank(DEF_FG, DEF_BG));
                 if cell.at & A_CONT != 0 {
                     continue;
                 }
@@ -1072,7 +1648,7 @@ impl Term {
                     s.push(ch);
                 }
             }
-            if !row.wrapped {
+            if !l.wrapped {
                 s.truncate(s.trim_end_matches(' ').len());
                 if y != by {
                     s.push('\n');
@@ -1091,65 +1667,89 @@ impl Term {
     // strip below the last one). `band` gathers everything that decides a
     // band's pixels, so the caller can skip bands whose key did not change.
 
-    pub fn bands(area: Rect, k: i32) -> usize {
-        (area.h.max(0) as usize).div_ceil((10 * k) as usize)
+    pub fn bands(area: Rect) -> usize {
+        (area.h.max(0) as usize).div_ceil(font::CELL_H as usize)
     }
 
-    pub fn band<'a>(&'a self, vr: usize, area: Rect, k: i32, focused: bool, blink_on: bool) -> Band<'a> {
-        let cw = 6 * k;
-        let chh = 10 * k;
-        let vis_rows = (area.h / chh).max(1) as usize;
-        let ncol = ((area.w / cw).max(1) as usize).min(self.cols);
+    pub fn band(&mut self, vr: usize, area: Rect, focused: bool, blink_on: bool) -> Band<'_> {
+        let cw = font::CELL_W;
+        let chh = font::CELL_H;
+        // everything read before the row is decoded: the returned Band keeps
+        // the term borrowed through its cells slice
+        let cols = self.cols;
         let hist_len = self.hist.len();
         let total = hist_len + self.lines.len();
+        let view = self.view;
         let abs = hist_len.saturating_sub(self.view) + vr;
         let py = area.y + vr as i32 * chh;
         let ph = chh.min(area.y + area.h - py);
+        let vis_rows = (area.h / chh).max(1) as usize;
+        let (cx, cy) = (self.x, self.y);
+        let cur_vis = self.cursor_visible();
+        let rev = self.modes & M_REVSCR != 0;
+        let sel_span = self.sel_sorted();
 
-        let cells: Option<&[Cell]> = if vr >= vis_rows || abs >= total {
-            None
-        } else if abs < hist_len {
-            Some(&self.hist[abs].c)
+        let row = if vr >= vis_rows { None } else { self.line(abs) };
+        let cells = row.as_ref().map(|l| l.cells);
+        let size = row.as_ref().map_or(L_SINGLE, |l| l.size);
+        let ver = row.as_ref().map_or(0, |l| l.ver);
+        let blink_row = row.is_some_and(|l| l.blink);
+        let ncol = if size == L_SINGLE {
+            ((area.w / cw).max(1) as usize).min(cols)
         } else {
-            Some(&self.lines[abs - hist_len].c)
+            ((area.w / (2 * cw)).max(1) as usize).min((cols / 2).max(1))
         };
 
-        let sel = match self.sel_sorted() {
+        let sel = match sel_span {
             Some(((ax, ay), (bx, by))) if cells.is_some() && ay <= abs && abs <= by => Some((
                 if abs == ay { ax } else { 0 },
-                if abs == by { bx } else { self.cols - 1 },
+                if abs == by { bx } else { cols - 1 },
             )),
             _ => None,
         };
 
-        let here = self.view == 0 && self.cursor_visible() && vr == self.y && vr < vis_rows && self.x < ncol;
+        let here = view == 0 && cur_vis && vr == cy && vr < vis_rows && cx < ncol;
         let cursor = match (here, focused, blink_on) {
             (false, ..) | (true, true, false) => None,
-            (true, f, _) => Some((self.x, f)),
+            (true, f, _) => Some((cx, f)),
         };
 
         // scrollback position indicator: only the bands it crosses
-        let thumb = if self.view > 0 {
+        let thumb = if view > 0 {
             let th = (((vis_rows as f32 / total.max(1) as f32) * area.h as f32).ceil() as i32).max(8);
-            let ty = area.y + ((area.h - th) as f32 * (1.0 - self.view as f32 / hist_len.max(1) as f32)) as i32;
+            let ty = area.y + ((area.h - th) as f32 * (1.0 - view as f32 / hist_len.max(1) as f32)) as i32;
             let ty = ty.max(area.y);
             (ty < py + ph && ty + th > py).then_some((ty, th))
         } else {
             None
         };
 
-        Band { rect: Rect::new(area.x, py, area.w, ph), ncol, cells, sel, cursor, thumb, k }
+        let rect = Rect::new(area.x, py, area.w, ph);
+        Band { rect, ncol, cells, size, ver, blink_row, reverse: rev, blink_on, sel, cursor, thumb }
     }
+}
+
+/// A decoded screen or scrollback line, as returned by `Term::line`.
+struct Line<'a> {
+    cells: &'a [Cell],
+    size: u8,
+    wrapped: bool,
+    ver: u32,
+    blink: bool,
 }
 
 pub struct Band<'a> {
     rect: Rect,
     ncol: usize,
     cells: Option<&'a [Cell]>,
+    size: u8,
+    ver: u32,       // the row's content version
+    blink_row: bool, // the row has blinking cells: key the phase in
+    reverse: bool,  // DECSCNM
+    blink_on: bool,
     sel: Option<(usize, usize)>,
     cursor: Option<(usize, bool)>, // column, focused
-    thumb: Option<(i32, i32)>,     // top, height
-    k: i32,
+    thumb: Option<(i32, i32)>,      // top, height
 }
 
 #[inline]
@@ -1159,15 +1759,15 @@ fn hash(h: u64, v: u64) -> u64 {
 }
 
 impl Band<'_> {
-    /// Fingerprint of the band's pixels. The pane rectangle is not included:
-    /// the caller redraws everything when the layout changes.
+    /// Fingerprint of the band's pixels: the row's content version instead of
+    /// a hash of every cell, so this is O(1). The pane rectangle is not
+    /// included: the caller redraws everything when the layout changes.
     pub fn key(&self) -> u64 {
-        let mut h = hash(0xCBF2_9CE4_8422_2325, self.ncol as u64);
-        if let Some(cells) = self.cells {
-            for i in 0..self.ncol {
-                let cell = cells.get(i).copied().unwrap_or(Cell::blank(DEF_FG, DEF_BG));
-                h = hash(h, cell.bits());
-            }
+        let mut h = hash(0xCBF2_9CE4_8422_2325, u64::from(self.ver));
+        h = hash(h, (self.ncol as u64) << 3 | u64::from(self.size) << 1 | u64::from(self.reverse));
+        // the blink phase only matters to lines with blinking text
+        if self.blink_row {
+            h = hash(h, u64::from(self.blink_on));
         }
         if let Some((a, b)) = self.sel {
             h = hash(h, 1 << 62 | (a as u64) << 16 | b as u64);
@@ -1186,29 +1786,64 @@ impl Band<'_> {
     }
 
     pub fn draw(&self, c: &mut Canvas) {
-        let k = self.k;
-        let (cw, chh) = (6 * k, 10 * k);
+        // double-width and double-height lines stretch every cell
+        let sx = if self.size == L_SINGLE { 1 } else { 2 };
+        let (cw, chh) = (font::CELL_W * sx, font::CELL_H);
         let Rect { x, y: py, w, h } = self.rect;
         let pal = font::palette();
-        c.rect(x, py, w, h, font::BG_TERM);
+        let (def_fg, def_bg) =
+            if self.reverse { (font::BG_TERM, font::FG_TERM) } else { (font::FG_TERM, font::BG_TERM) };
+        c.rect(x, py, w, h, def_bg);
+
+        let glyph = |c: &mut Canvas, px: i32, cell: Cell, fg: u32, bg: u32| {
+            let bold = cell.at & A_BOLD != 0;
+            match self.size {
+                L_SINGLE => c.glyph(px, py, cell.ch(), fg, bold),
+                L_WIDE => c.glyph_stretched(px, py, cell.ch(), fg, bg, bold, 1, self.rect),
+                L_TOP => c.glyph_stretched(px, py, cell.ch(), fg, bg, bold, 2, self.rect),
+                _ => c.glyph_stretched(px, py, cell.ch(), fg, bg, bold, 2, self.rect),
+            }
+        };
+        let colors = |cell: Cell| {
+            let mut fg = if cell.fg == DEF_FG { def_fg } else { pal[cell.fg as usize] };
+            let mut bg = if cell.bg == DEF_BG { def_bg } else { pal[cell.bg as usize] };
+            if cell.at & A_REV != 0 {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if cell.at & A_DIM != 0 {
+                fg = 0xFF00_0000 | (((fg >> 1) & 0x7F7F7F) + ((bg >> 1) & 0x7F7F7F));
+            }
+            (fg, bg)
+        };
+        let hidden = |cell: Cell| cell.at & A_HIDDEN != 0 || (cell.at & A_BLINK != 0 && !self.blink_on);
 
         if let Some(cells) = self.cells {
             for vx in 0..self.ncol {
                 let cell = cells.get(vx).copied().unwrap_or(Cell::blank(DEF_FG, DEF_BG));
-                let mut fg = if cell.fg == DEF_FG { font::FG_TERM } else { pal[cell.fg as usize] };
-                let mut bg = if cell.bg == DEF_BG { font::BG_TERM } else { pal[cell.bg as usize] };
-                if cell.at & A_REV != 0 {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
                 let px = x + vx as i32 * cw;
-                if bg != font::BG_TERM {
+                // the common case: default colours, no attributes, no
+                // selection — draw the glyph and move on
+                if cell.at == 0
+                    && cell.fg == DEF_FG
+                    && cell.bg == DEF_BG
+                    && !self.sel.is_some_and(|(a, b)| vx >= a && vx <= b)
+                {
+                    // a space in default colours needs no pixels at all
+                    if cell.ch() != u32::from(b' ') {
+                        glyph(c, px, cell, def_fg, def_bg);
+                    }
+                    continue;
+                }
+                let (fg, bg) = colors(cell);
+                if bg != def_bg {
                     c.rect(px, py, cw, chh, bg);
                 }
                 // the second half of a wide character only has a background
-                if cell.at & A_CONT == 0 {
-                    c.glyph(px, py, cell.ch(), k, fg, cell.at & A_BOLD != 0);
-                    if cell.at & A_UNDER != 0 {
-                        c.rect(px, py + 8 * k, cw, k, fg);
+                if cell.at & A_CONT == 0 && !hidden(cell) {
+                    glyph(c, px, cell, fg, bg);
+                    // the underline belongs to the lower half of a tall line
+                    if cell.at & A_UNDER != 0 && self.size != L_TOP {
+                        c.rect(px, py + font::UNDER, cw, 1, fg);
                     }
                 }
                 if self.sel.is_some_and(|(a, b)| vx >= a && vx <= b) {
@@ -1220,9 +1855,11 @@ impl Band<'_> {
         if let Some((col, focused)) = self.cursor {
             let cx = x + col as i32 * cw;
             if focused {
-                if let Some(cell) = self.cells.and_then(|r| r.get(col)) {
+                if let Some(cell) = self.cells.and_then(|r| r.get(col)).copied() {
                     c.rect(cx, py, cw, chh, font::CURSOR);
-                    c.glyph(cx, py, cell.ch(), k, font::BG_TERM, cell.at & A_BOLD != 0);
+                    if !hidden(cell) {
+                        glyph(c, cx, cell, font::BG_TERM, font::CURSOR);
+                    }
                 }
             } else {
                 c.blend_rect(cx, py, cw, 1, font::CURSOR, 150);
@@ -1239,11 +1876,270 @@ impl Band<'_> {
     }
 }
 
+// scrollback storage helpers ----------------------------------------------
+
+/// Append the cells of `h`'s runs to `out`.
+fn decode_runs(slab: &[Run], h: &HistRow, out: &mut Vec<Cell>) {
+    let (f, n) = (h.first as usize, h.runs as usize);
+    for run in &slab[f..f + n] {
+        out.extend(std::iter::repeat_n(run.cell, usize::from(run.count)));
+    }
+}
+
+/// Whether a stored row holds nothing but blanks (and does not wrap).
+fn hist_row_blank(h: &HistRow, slab: &[Run]) -> bool {
+    let (f, n) = (h.first as usize, h.runs as usize);
+    !h.wrapped && slab[f..f + n].iter().all(|r| is_blank(&r.cell))
+}
+
+/// Rewrite the slab so it holds exactly the runs the rows reference: dropped
+/// rows' runs go away, and unwrapped rows lose their trailing blank runs (the
+/// compressed form of `used_len` truncation).
+fn compact_slab(rows: &mut VecDeque<HistRow>, slab: &mut Vec<Run>) {
+    let mut w = 0usize;
+    for h in rows.iter_mut() {
+        let old = h.first as usize;
+        let mut n = h.runs as usize;
+        if !h.wrapped {
+            while n > 0 && is_blank(&slab[old + n - 1].cell) {
+                n -= 1;
+            }
+        }
+        if n > 0 && w != old {
+            slab.copy_within(old..old + n, w);
+        }
+        h.first = w as u32;
+        h.runs = n as u32;
+        w += n;
+    }
+    slab.truncate(w);
+    if slab.capacity() > w * 2 + 4096 {
+        slab.shrink_to_fit();
+    }
+}
+
 struct Reflowed {
-    hist: VecDeque<Row>,
+    hist: VecDeque<HistRow>,
+    slab: Vec<Run>,
     lines: VecDeque<Row>,
     x: usize,
     y: usize,
+}
+
+/// One input row of a reflow: a compressed scrollback row, or a live screen
+/// row taken by value.
+enum InRow {
+    Hist(HistRow),
+    Live(Row),
+}
+
+impl InRow {
+    fn size(&self) -> u8 {
+        match self {
+            InRow::Hist(h) => h.size,
+            InRow::Live(r) => r.size,
+        }
+    }
+
+    fn wrapped(&self) -> bool {
+        match self {
+            InRow::Hist(h) => h.wrapped,
+            InRow::Live(r) => r.wrapped,
+        }
+    }
+
+    fn first_cell(&self, slab: &[Run]) -> Option<Cell> {
+        match self {
+            InRow::Hist(h) => slab.get(h.first as usize).map(|r| r.cell),
+            InRow::Live(r) => r.c.first().copied(),
+        }
+    }
+}
+
+/// Rows of a reflow being built, RLE-encoded straight into the new slab: no
+/// `Vec<Cell>` per output row and no all-rows buffer is materialised.
+#[derive(Default)]
+struct OutBuilder {
+    slab: Vec<Run>,
+    rows: VecDeque<HistRow>,
+    first: usize,  // slab index where the row being built starts
+    len: usize,    // cells already in the row being built
+    blink: bool,   // some cell in the row being built has A_BLINK
+}
+
+impl OutBuilder {
+    fn push_cell(&mut self, cell: Cell) {
+        // the last run only merges into the row currently being built
+        if self.len > 0
+            && self.slab.len() > self.first
+            && self.slab.last().is_some_and(|r| r.cell == cell)
+        {
+            self.slab.last_mut().unwrap().count += 1;
+        } else {
+            self.slab.push(Run { count: 1, cell });
+        }
+        if cell.at & A_BLINK != 0 {
+            self.blink = true;
+        }
+        self.len += 1;
+    }
+
+    fn push_cells(&mut self, cells: &[Cell]) {
+        for &c in cells {
+            self.push_cell(c);
+        }
+    }
+
+    /// Close the row being built, padding it to `nc` cells.
+    fn finish(&mut self, nc: usize, wrapped: bool, size: u8) {
+        while self.len < nc {
+            self.push_cell(Cell::blank(DEF_FG, DEF_BG));
+        }
+        let runs = self.slab.len() - self.first;
+        self.rows.push_back(HistRow {
+            first: self.first as u32,
+            runs: runs as u32,
+            wrapped,
+            size,
+            ver: 0, // resize() assigns fresh versions to everything
+            blink: self.blink,
+        });
+        self.first = self.slab.len();
+        self.len = 0;
+        self.blink = false;
+    }
+}
+
+/// Re-wrap scrollback + screen to `nc` columns, storing the scrollback as
+/// runs in a fresh slab. Nothing is cut off: long lines continue on the next
+/// row and join up again when the window grows. Output rows are emitted
+/// straight into the run stream, so no more than one logical line is
+/// materialised at a time; the screen/hist split happens at the end (it
+/// depends on where the cursor ends up). `cursor` is (column, row index into
+/// the combined stream); `pending_wrap` says the cursor still has to wrap
+/// before the next character.
+fn reflow(
+    hist: VecDeque<HistRow>,
+    slab: Vec<Run>,
+    lines: VecDeque<Row>,
+    cursor: (usize, usize),
+    pending_wrap: bool,
+    nc: usize,
+    nr: usize,
+) -> Reflowed {
+    let (cur_x, cur_row) = cursor;
+    let mut input: VecDeque<InRow> =
+        hist.into_iter().map(InRow::Hist).chain(lines.into_iter().map(InRow::Live)).collect();
+    let mut ob = OutBuilder::default();
+    let (mut x, mut y) = (0usize, 0usize);
+    let mut line: Vec<Cell> = Vec::new(); // one logical line
+    let mut cur_off: Option<usize> = None;
+    let mut tmp: Vec<Cell> = Vec::new();
+    let mut i = 0usize;
+
+    while let Some(ir) = input.pop_front() {
+        if ir.size() != L_SINGLE && line.is_empty() {
+            // double-size lines are drawn art, not flowing text: keep them
+            let size = ir.size();
+            let y_idx = ob.rows.len();
+            match ir {
+                InRow::Live(mut row) => {
+                    row.c.resize(nc, Cell::blank(DEF_FG, DEF_BG));
+                    ob.push_cells(&row.c);
+                }
+                InRow::Hist(h) => {
+                    tmp.clear();
+                    decode_runs(&slab, &h, &mut tmp);
+                    tmp.resize(nc, Cell::blank(DEF_FG, DEF_BG));
+                    ob.push_cells(&tmp);
+                }
+            }
+            ob.finish(nc, false, size);
+            if i == cur_row {
+                (x, y) = (cur_x.min(nc - 1), y_idx);
+            }
+            i += 1;
+            continue;
+        }
+        if i == cur_row {
+            cur_off = Some(line.len() + cur_x);
+        }
+        let wrapped = ir.wrapped();
+        match ir {
+            InRow::Live(row) => line.extend_from_slice(&row.c),
+            InRow::Hist(h) => decode_runs(&slab, &h, &mut line),
+        }
+        i += 1;
+        if wrapped && input.front().is_some_and(|n| n.size() == L_SINGLE) {
+            // drop the filler left when a wide char did not fit
+            if input
+                .front()
+                .and_then(|n| n.first_cell(&slab))
+                .is_some_and(|c| c.at & A_WIDE != 0)
+                && line.last().is_some_and(is_blank)
+            {
+                line.pop();
+            }
+            continue;
+        }
+
+        // flush one logical line as nc-wide rows
+        let used = used_len(&line);
+        line.resize(used.max(cur_off.unwrap_or(0)), Cell::blank(DEF_FG, DEF_BG));
+        let mut k = 0;
+        while k < line.len() {
+            let cell = line[k];
+            let w = if cell.at & A_WIDE != 0 && k + 1 < line.len() { 2 } else { 1 };
+            if ob.len + w > nc {
+                ob.finish(nc, true, L_SINGLE);
+            }
+            if let Some(o) = cur_off.filter(|&o| o >= k && o < k + w) {
+                x = ob.len + (o - k);
+                y = ob.rows.len();
+            }
+            ob.push_cells(&line[k..k + w]);
+            k += w;
+        }
+        // cursor just past the last character
+        if cur_off.is_some_and(|o| o >= line.len()) {
+            if ob.len == nc && !pending_wrap {
+                ob.finish(nc, true, L_SINGLE);
+            }
+            x = ob.len;
+            y = ob.rows.len();
+        }
+        ob.finish(nc, false, L_SINGLE);
+        line.clear();
+        cur_off = None;
+    }
+
+    // unused space below the cursor does not push text into the scrollback
+    while ob.rows.len() > y + 1 && ob.rows.back().is_some_and(|h| hist_row_blank(h, &ob.slab)) {
+        ob.rows.pop_back();
+    }
+
+    // the screen is the bottom of the buffer, but always contains the cursor
+    let start = ob.rows.len().saturating_sub(nr).min(y);
+    let n_screen = ob.rows.len() - start;
+    let mut screen: Vec<Row> = Vec::with_capacity(n_screen);
+    for _ in 0..n_screen {
+        let h = ob.rows.pop_back().unwrap();
+        let mut c = Vec::with_capacity(nc);
+        decode_runs(&ob.slab, &h, &mut c);
+        screen.push(Row { c, wrapped: h.wrapped, size: h.size, ver: 0, blink: h.blink, wide: false });
+    }
+    screen.reverse();
+    let mut lines: VecDeque<Row> = screen.into();
+    while lines.len() < nr {
+        lines.push_back(Row::new(nc, DEF_FG, DEF_BG));
+    }
+
+    // cap the scrollback, then compact the slab in one pass (drops the runs of
+    // evicted rows and trailing blank runs of unwrapped rows)
+    let excess = ob.rows.len().saturating_sub(HISTORY);
+    ob.rows.drain(..excess);
+    compact_slab(&mut ob.rows, &mut ob.slab);
+    Reflowed { hist: ob.rows, slab: ob.slab, lines, x, y: y - start }
 }
 
 fn is_blank(c: &Cell) -> bool {
@@ -1252,88 +2148,6 @@ fn is_blank(c: &Cell) -> bool {
 
 fn used_len(cells: &[Cell]) -> usize {
     cells.iter().rposition(|c| !is_blank(c)).map_or(0, |p| p + 1)
-}
-
-/// Re-wrap scrollback + screen to `nc` columns. Nothing is cut off: long lines
-/// continue on the next row and join up again when the window grows.
-/// `cursor` is (column, row index into `rows`).
-/// `pending_wrap` says the cursor still has to wrap before the next character.
-fn reflow(rows: Vec<Row>, cursor: (usize, usize), pending_wrap: bool, nc: usize, nr: usize) -> Reflowed {
-    let (cur_x, cur_row) = cursor;
-    let mut out: Vec<Row> = Vec::with_capacity(rows.len());
-    let (mut x, mut y) = (0, 0);
-    let mut line: Vec<Cell> = Vec::new(); // one logical line
-    let mut cur_off = None;
-    let mut rows = rows.into_iter().enumerate().peekable();
-
-    while let Some((i, row)) = rows.next() {
-        if i == cur_row {
-            cur_off = Some(line.len() + cur_x);
-        }
-        line.extend_from_slice(&row.c);
-        if row.wrapped {
-            if let Some((_, next)) = rows.peek() {
-                // drop the filler left when a wide char did not fit
-                if next.c.first().is_some_and(|c| c.at & A_WIDE != 0) && line.last().is_some_and(is_blank) {
-                    line.pop();
-                }
-                continue;
-            }
-        }
-
-        let used = used_len(&line);
-        line.resize(used.max(cur_off.unwrap_or(0)), Cell::blank(DEF_FG, DEF_BG));
-
-        let mut cur = Row { c: Vec::with_capacity(nc), wrapped: false };
-        let mut k = 0;
-        while k < line.len() {
-            let cell = line[k];
-            let w = if cell.at & A_WIDE != 0 && k + 1 < line.len() { 2 } else { 1 };
-            if cur.c.len() + w > nc {
-                cur.c.resize(nc, Cell::blank(DEF_FG, DEF_BG));
-                cur.wrapped = true;
-                out.push(std::mem::replace(&mut cur, Row { c: Vec::with_capacity(nc), wrapped: false }));
-            }
-            if cur_off.is_some_and(|o| o >= k && o < k + w) {
-                (x, y) = (cur.c.len() + (cur_off.unwrap_or(0) - k), out.len());
-            }
-            cur.c.extend_from_slice(&line[k..k + w]);
-            k += w;
-        }
-        // cursor just past the last character
-        if cur_off.is_some_and(|o| o >= line.len()) {
-            if cur.c.len() == nc && !pending_wrap {
-                cur.wrapped = true;
-                out.push(std::mem::replace(&mut cur, Row { c: Vec::with_capacity(nc), wrapped: false }));
-            }
-            (x, y) = (cur.c.len(), out.len());
-        }
-        cur.c.resize(nc, Cell::blank(DEF_FG, DEF_BG));
-        out.push(cur);
-        line.clear();
-        cur_off = None;
-    }
-
-    // unused space below the cursor does not push text into the scrollback
-    while out.len() > y + 1 && out.last().is_some_and(|r| !r.wrapped && r.c.iter().all(is_blank)) {
-        out.pop();
-    }
-
-    // the screen is the bottom of the buffer, but always contains the cursor
-    let start = out.len().saturating_sub(nr).min(y);
-    let mut lines: VecDeque<Row> = out.split_off(start).into();
-    lines.resize_with(nr, || Row::new(nc, DEF_FG, DEF_BG));
-    let mut hist: VecDeque<Row> = out.into();
-    let excess = hist.len().saturating_sub(HISTORY);
-    hist.drain(..excess);
-    for row in &mut hist {
-        if !row.wrapped {
-            row.c.truncate(used_len(&row.c));
-            row.c.shrink_to_fit();
-        }
-    }
-    hist.shrink_to_fit();
-    Reflowed { hist, lines, x, y: y - start }
 }
 
 trait SetBit {
@@ -1585,6 +2399,28 @@ mod tests {
     }
 
     #[test]
+    fn resize_joins_wrapped_scrollback_rows() {
+        let mut t = Term::new(5, 2);
+        t.feed(b"abcdefghijk\r\nxy");
+        assert_eq!(t.hist_len(), 2, "wrapped halves are in the scrollback");
+        t.resize(20, 4);
+        assert_eq!(row_str(&t, 0).trim_end(), "abcdefghijk");
+        assert_eq!(row_str(&t, 1).trim_end(), "xy");
+        assert_eq!((t.x, t.y), (2, 1));
+    }
+
+    #[test]
+    fn resize_shrink_and_grow_is_lossless_with_wide_chars() {
+        let mut t = Term::new(12, 4);
+        t.feed("漢字abc\r\nplain\r\n$ ".as_bytes());
+        let before: Vec<String> = (0..4).map(|y| row_str(&t, y).trim_end().to_string()).collect();
+        t.resize(6, 2);
+        t.resize(12, 4);
+        let after: Vec<String> = (0..4).map(|y| row_str(&t, y).trim_end().to_string()).collect();
+        assert_eq!(before, after);
+    }
+
+    #[test]
     fn resize_behind_alt_screen_keeps_shell_text() {
         let mut t = term();
         t.feed(b"abcdefghij\x1b[?1049h");
@@ -1619,9 +2455,36 @@ mod tests {
     fn scrollback_rows_are_trimmed() {
         let mut t = Term::new(20, 2);
         t.feed(b"ab\r\ncd\r\nef");
-        assert_eq!(t.hist[0].c.len(), 2);
+        assert_eq!(t.line(0).map(|l| l.cells.len()), Some(2));
         t.sel = Some(((0, 0), (19, 0)));
         assert_eq!(t.sel_text().as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn hist_runs_roundtrip_and_compact() {
+        let mut t = Term::new(20, 2);
+        for i in 0..HISTORY + 10 {
+            // digits defeat naive run merging on purpose
+            t.feed(format!("a{i:03}b{i:03}\r\n").as_bytes());
+        }
+        assert_eq!(t.hist.len(), HISTORY);
+        t.compact();
+        // the slab holds exactly the runs the rows reference
+        let runs: u64 = t.hist.iter().map(|h| h.runs as u64).sum();
+        assert_eq!(runs, t.slab.len() as u64);
+        // spot-check rows: content survives the slab layout. The last 1000
+        // pushed rows are kept; pushing started once the screen was full.
+        for y in [0usize, HISTORY / 2, HISTORY - 1] {
+            let s: String = t
+                .line(y)
+                .unwrap()
+                .cells
+                .iter()
+                .map(|c| char::from_u32(c.ch()).unwrap())
+                .collect();
+            assert!(s.trim_end().starts_with('a'), "row {y}: {s:?}");
+            assert!(s.trim_end().ends_with(&format!("b{:03}", 9 + y)), "row {y}: {s:?}");
+        }
     }
 
     #[test]
@@ -1656,15 +2519,125 @@ mod tests {
 
     #[test]
     fn band_keys_change_only_for_the_edited_row() {
-        let area = Rect::new(0, 0, 240, 120);
+        let area = Rect::new(0, 0, 240, 128);
         let mut t = term();
         t.feed(b"one\r\ntwo\r\n");
-        let keys = |t: &Term| (0..Term::bands(area, 2)).map(|v| t.band(v, area, 2, true, true).key()).collect::<Vec<_>>();
-        let before = keys(&t);
+        let keys = |t: &mut Term| (0..Term::bands(area)).map(|v| t.band(v, area, true, true).key()).collect::<Vec<_>>();
+        let before = keys(&mut t);
         t.feed(b"\x1b[1;1HONE\x1b[3;1H");
-        let after = keys(&t);
+        let after = keys(&mut t);
         assert_ne!(before[0], after[0]);
         assert_eq!(before[1..], after[1..]);
+    }
+
+    #[test]
+    fn parse_throughput() {
+        // smoke benchmark, printed not asserted: `cargo test --release -- --nocapture`
+        let mut t = Term::new(177, 50);
+        let chunk = b"The quick brown fox jumps over the lazy dog 0123456789\r\n".repeat(128);
+        let n = 200 * chunk.len();
+        let start = std::time::Instant::now();
+        for _ in 0..200 {
+            t.feed(&chunk);
+        }
+        let dt = start.elapsed().as_secs_f64();
+        println!("feed: {n} B in {dt:.3}s = {:.0} MB/s", n as f64 / dt / 1e6);
+    }
+
+    #[test]
+    fn scroll_throughput() {
+        // smoke benchmark, printed not asserted: `cargo test --release -- --nocapture`
+        let mut t = Term::new(177, 50);
+        let line = *b"0123456789 abcdefghijklmnopqrstuvwxyz 0123456789\r\n";
+        let n = 100_000;
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            t.feed(&line);
+        }
+        let dt = start.elapsed().as_secs_f64();
+        println!("scroll: {n} lines in {dt:.3}s = {:.0} Klines/s", n as f64 / dt / 1e3);
+    }
+
+    #[test]
+    fn text_throughput() {
+        // smoke benchmark, printed not asserted: `cargo test --release -- --nocapture`
+        let mut t = Term::new(177, 50);
+        let line = *b"The quick brown fox jumps over the lazy dog 0123456789\r\n";
+        let n = 100_000;
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            t.feed(&line);
+        }
+        let dt = start.elapsed().as_secs_f64();
+        println!("text: {n} lines in {dt:.3}s = {:.0} Klines/s", n as f64 / dt / 1e3);
+    }
+
+    #[test]
+    fn scroll_hint_counts_full_screen_scrolls() {
+        let mut t = Term::new(20, 4);
+        t.feed(b"a\r\nb\r\nc\r\nd\r\ne");
+        assert_eq!(t.scrolled, 1);
+        t.scrolled = 0;
+        // a scroll inside a region does not shift the whole screen
+        t.feed(b"\x1b[2;3r\x1b[3;1Hx\r\n");
+        assert_eq!(t.scrolled, 0);
+        t.resize(20, 5);
+        assert_eq!(t.scrolled, 0, "a reflow is fresh content, not a shift");
+        t.feed(b"\x1b[2J\x1b[H"); // known cursor position for the last part
+        t.feed(b"f\r\ng\r\nh\r\ni\r\nj\r\nk");
+        assert_eq!(t.scrolled, 1);
+    }
+
+    #[test]
+    fn scroll_blit_matches_full_redraw() {
+        use crate::font::{Canvas, Rect};
+        let (cols, rows) = (30usize, 6usize);
+        let (cw, chh) = (font::CELL_W, font::CELL_H);
+        let area = Rect::new(0, 0, cols as i32 * cw, rows as i32 * chh);
+        let mut t = Term::new(cols, rows);
+        t.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
+        // first frame: draw every band, remember the keys
+        let mut keys: Vec<u64> = Vec::new();
+        let mut px = vec![font::BG_TERM; (area.w * area.h) as usize];
+        {
+            let mut c = Canvas::new(area.w, area.h, &mut px);
+            for vr in 0..Term::bands(area) {
+                let band = t.band(vr, area, false, true);
+                keys.push(band.key());
+                band.draw(&mut c);
+            }
+        }
+        // two more lines scroll the screen up two rows
+        t.feed(b"\r\nseven\r\neight");
+        let k = t.scrolled as usize;
+        t.scrolled = 0;
+        let nband = Term::bands(area);
+        assert_eq!(k, 2);
+        // incremental frame: blit + rotate the keys + redraw only mismatches
+        {
+            let mut c = Canvas::new(area.w, area.h, &mut px);
+            c.set_clip(Some(area));
+            c.shift_up(area, k as i32 * chh);
+            keys.rotate_left(k);
+            keys[nband - k..nband].fill(u64::MAX);
+            for vr in 0..nband {
+                let band = t.band(vr, area, false, true);
+                let key = band.key();
+                if keys[vr] != key {
+                    band.draw(&mut c);
+                    keys[vr] = key;
+                }
+            }
+        }
+        // the incremental frame must be pixel-identical to a full redraw
+        let mut fresh = vec![font::BG_TERM; (area.w * area.h) as usize];
+        {
+            let mut c = Canvas::new(area.w, area.h, &mut fresh);
+            for vr in 0..nband {
+                t.band(vr, area, false, true).draw(&mut c);
+            }
+        }
+        assert_eq!(px, fresh);
     }
 
     #[test]
@@ -1672,5 +2645,114 @@ mod tests {
         let mut t = term();
         t.feed(b"\x1b[2;6r\x1b[4;1H\x1b[99A");
         assert_eq!(t.y, 1);
+    }
+
+    #[test]
+    fn right_margin_keeps_the_cursor_on_the_last_column() {
+        let mut t = term();
+        t.feed(b"\x1b[1;20HA\x08 B");
+        assert_eq!(row_str(&t, 0).trim_start(), "B");
+        t.feed(b"\x1b[2;20HC\x1b[K");
+        assert_eq!(row_str(&t, 1).trim_end(), "", "EL erases the last column");
+    }
+
+    #[test]
+    fn controls_act_inside_escape_sequences() {
+        let mut t = term();
+        t.feed(b"A\x1b[2\x08CB\x1b[\r3CC");
+        assert_eq!(row_str(&t, 0).trim_end(), "A BC");
+    }
+
+    #[test]
+    fn region_reset_tab_clear_and_origin_mode() {
+        let mut t = term();
+        t.feed(b"\x1b[2;4r\x1b[r");
+        assert_eq!((t.top, t.bot), (0, 5), "CSI r without parameters");
+        t.feed(b"\x1b[3g\r\t");
+        assert_eq!(t.x, 19);
+        t.feed(b"\x1b[3;4r\x1b[?6h\x1b[99;1H\x1b[6n");
+        assert_eq!(t.y, 3, "origin mode stays inside the region");
+        assert_eq!(t.resp, b"\x1b[2;1R");
+    }
+
+    #[test]
+    fn alignment_test_and_double_lines() {
+        let mut t = term();
+        t.feed(b"\x1b#8");
+        assert_eq!(row_str(&t, 5), "E".repeat(20));
+        t.feed(b"\x1b[2J\x1b[H\x1b#6abcdefghijkl");
+        assert_eq!(row_str(&t, 0).trim_end(), "abcdefghij", "half as many columns");
+        assert_eq!(row_str(&t, 1).trim_end(), "kl");
+        assert!(t.is_double(0) && !t.is_double(1));
+    }
+
+    #[test]
+    fn vt52_cursor_addressing() {
+        let mut t = term();
+        t.feed(b"\x1b[?2l\x1bY\"#X\x1b<\x1b[1;1HY");
+        assert_eq!((text_at(&t, 3, 2), text_at(&t, 0, 0)), ('X', 'Y'));
+    }
+
+    #[test]
+    fn insert_mode_repeat_and_reset_from_alt_screen() {
+        let mut t = term();
+        t.feed(b"ac\x1b[1;2H\x1b[4hb\x1b[4l\x1b[2;1Hz\x1b[3b");
+        assert_eq!(row_str(&t, 0).trim_end(), "abc");
+        assert_eq!(row_str(&t, 1).trim_end(), "zzzz");
+        t.feed(b"\x1b[?1049h\x1bc");
+        assert!(!t.alt() && t.alt.is_none());
+    }
+
+    #[test]
+    fn colon_colors_and_default_markers() {
+        let mut t = term();
+        t.feed(b"\x1b[38:2::10:20:30;4:3mA");
+        assert_eq!(t.lines[0].c[0].fg, font::quantize(10, 20, 30));
+        assert_eq!(t.lines[0].c[0].at, A_UNDER);
+        t.feed(b"\x1b[0;38;5;253;48;5;254mB");
+        let b = t.lines[0].c[1];
+        assert!(b.fg != DEF_FG && b.bg != DEF_BG);
+    }
+
+    #[test]
+    fn only_colour_queries_are_answered() {
+        let mut t = term();
+        t.feed(b"\x1b]11;#ffffff\x07");
+        assert!(t.resp.is_empty());
+        t.feed(b"\x1b]11;?\x07");
+        assert!(!t.resp.is_empty());
+    }
+
+    #[test]
+    fn random_feeds_and_resizes_keep_the_slab_sound() {
+        // a tiny LCG keeps this reproducible
+        let mut seed = 0x5EED_1234u64;
+        let mut rnd = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut t = Term::new(12, 4);
+        let pieces: [&str; 10] = [
+            "hello", "abc\r\n", "\x1b[31mred\x1b[0m\r\n", "漢字\r\n", "x",
+            "\x1b[2J", "\x1b[?1049h", "\x1b[?1049l", "\r\n\r\n", "\x1b#6wide",
+        ];
+        for step in 0..500 {
+            t.feed(pieces[rnd(10) as usize].as_bytes());
+            if rnd(4) == 0 {
+                t.resize(6 + rnd(20) as usize, 2 + rnd(6) as usize);
+            }
+            // invariants after every step
+            assert!(t.hist.len() <= HISTORY);
+            for h in &t.hist {
+                let (f, n) = (h.first as usize, h.runs as usize);
+                assert!(f + n <= t.slab.len(), "run range out of the slab at step {step}");
+            }
+            let total = t.hist.len() + t.rows;
+            for y in 0..total {
+                if let Some(l) = t.line(y) {
+                    assert!(l.cells.len() <= t.cols.max(1) * 3, "row {y} decodes too long at step {step}");
+                }
+            }
+        }
     }
 }
