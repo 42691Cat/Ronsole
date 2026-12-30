@@ -1,6 +1,6 @@
 [package]
 name = "Ronsole"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100.1"
 description = "Lightweight Wayland terminal emulator with a bitmap font and tabs"
