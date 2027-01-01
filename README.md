@@ -39,55 +39,68 @@ For the intended experience, installing Fish is recommended.
 
 ## Installation
 
-### Ubuntu / Debian or derivatives of those
-Open a terminal and install the required build tools:
-```sh
-sudo apt update
-sudo apt install -y build-essential curl
-```
-Install Rust using `rustup`:
-```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-```
-Activate the Rust environment:
-```sh
-source "$HOME/.cargo/env"
-```
-Update Rust to the latest stable version:
-```sh
-rustup update stable
-rustup default stable
-```
-Install Fish:
-```sh
-sudo apt install -y fish
-```
+### Dependencies
 
+#### Ubuntu / Debian and derivatives
 
-### Arch Linux / Arch derivatives
 Install the required dependencies:
-```sh
-sudo pacman -S --needed base-devel rustup fish
-```
+
+    sudo apt update
+    sudo apt install -y build-essential curl fish
+
+Install Rust using rustup:
+
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+    source "$HOME/.cargo/env"
+    rustup update stable
+    rustup default stable
+
+#### Arch Linux and derivatives
+
+Install the required dependencies:
+
+    sudo pacman -S --needed base-devel rustup fish
+
 Configure Rust:
-```sh
-rustup default stable
-rustup update stable
-```
 
+    rustup default stable
+    rustup update stable
 
-### Fedora
+#### Fedora
+
 Install the required dependencies:
-```sh
-sudo dnf install gcc gcc-c++ make curl fish
-```
-Install Rust using `rustup`:
-```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-source "$HOME/.cargo/env"
-rustup update stable
-rustup default stable
-```
+
+    sudo dnf install gcc gcc-c++ make curl fish
+
+Install Rust using rustup:
+
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+    source "$HOME/.cargo/env"
+    rustup update stable
+    rustup default stable
+
+### Build and install
+
+From the repository root:
+
+    cargo build --release
+
+    mkdir -p "$HOME/.local/bin"
+    mkdir -p "$HOME/.local/share/applications"
+
+    install -Dm755 target/release/Ronsole \
+        "$HOME/.local/bin/Ronsole"
+
+    EXEC_PATH="$HOME/.local/bin/Ronsole"
+
+    sed "s|@EXEC_PATH@|$EXEC_PATH|g" \
+        packaging/ronsole.desktop \
+        > "$HOME/.local/share/applications/ronsole.desktop"
+
+### Uninstallation
+
+    rm -f "$HOME/.local/bin/Ronsole"
+    rm -f "$HOME/.local/share/applications/ronsole.desktop"
 
 
 ## Verify Dependencies
