@@ -4,6 +4,7 @@
 //! One thread (main): the Wayland event loop, the pty reads, the key repeat
 //! timer and SIGCHLD reaping all live on one epoll (see pty.rs / term.rs).
 
+mod desktop;
 mod font;
 mod pty;
 mod term;
@@ -36,9 +37,9 @@ use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_offer_v1::{self, ZwpPrimarySelectionOfferV1},
     zwp_primary_selection_source_v1::{self, ZwpPrimarySelectionSourceV1},
 };
-use wayland_protocols::xdg::decoration::zv1::client::{
-    zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
-    zxdg_toplevel_decoration_v1::{Mode, ZxdgToplevelDecorationV1},
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1::{self, WpCursorShapeDeviceV1},
+    wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface as xs, xdg_toplevel as xt, xdg_wm_base as wm};
 
@@ -48,6 +49,12 @@ use font::{Canvas, Rect};
 
 const TAB_H: i32 = 28;
 const GAP: i32 = 4;
+/// The client-side window border, one pixel like the tab/terminal separator.
+const BORDER: i32 = 1;
+/// How close to the window edge a click still means "resize" (no server frame).
+const RESIZE: i32 = 6;
+/// Bitmap labels of the window buttons: minimize, maximize, close.
+const WIN_LABELS: [&str; 3] = ["\u{E001}", "\u{25A1}", "\u{E000}"];
 const MAX_EPOLL_EVENTS: usize = 16;
 const DEFAULT_W: i32 = 1600;
 const DEFAULT_H: i32 = 800;
@@ -319,6 +326,7 @@ enum Hit {
     TabX(usize),
     NewTab,
     ScrollTabs(i32),
+    Win(usize),
 }
 
 /// Where the parts of the tab bar are, recomputed by `update_tab_bar`.
@@ -330,6 +338,8 @@ struct TabBar {
     plus_hover: bool,        // the + button under the pointer
     arrows: Option<[Rect; 2]>, // only when the tabs do not fit
     arrows_hover: [bool; 2], // the < > buttons under the pointer
+    win: [Rect; 3],         // minimize / maximize / close, rightmost in the bar
+    win_hover: [bool; 3],   // the window buttons under the pointer
     scroll: i32,
     max_scroll: i32,
     hover: Option<usize>,    // the tab under the pointer, if it is not active
@@ -513,10 +523,205 @@ impl Drop for Buf {
     }
 }
 
+// fallback cursors -------------------------------------------------------
+// Without cursor-shape-v1 (older compositors) the pointer image is ours to
+// draw: five 24x24 ARGB surfaces in one shm pool — an arrow and the four
+// resize directions — white with a black outline, like the classic X11
+// cursors, so they read on the dark terminal as well as on light UI.
+
+const CUR_SZ: i32 = 24;
+const CUR_N: usize = 5;
+const CUR_HOT: [(i32, i32); CUR_N] = [(2, 2), (12, 12), (12, 12), (12, 12), (12, 12)];
+
+/// The plain arrow's silhouette, 11x16, placed at (2, 2).
+#[rustfmt::skip]
+const ARROW: [&str; 16] = [
+    "X",
+    "XX",
+    "XXX",
+    "XXXX",
+    "XXXXX",
+    "XXXXXX",
+    "XXXXXXX",
+    "XXXXXXXX",
+    "XXXXXXXXX",
+    "XXXXXXXXXX",
+    "XXXXX",
+    "..XXXX",
+    "..XXXX",
+    "..XXXX",
+    "..XXXX",
+    "..XXXX",
+];
+
+struct FbCursors {
+    pool: wl_shm_pool::WlShmPool,
+    buf: [wl_buffer::WlBuffer; CUR_N],
+    surface: [wl_surface::WlSurface; CUR_N],
+    ptr: *mut u32,
+    cap: usize,
+}
+
+impl FbCursors {
+    fn new(
+        shm: &wl_shm::WlShm,
+        compositor: &wl_compositor::WlCompositor,
+        qh: &QueueHandle<App>,
+    ) -> io::Result<FbCursors> {
+        let cap = CUR_SZ as usize * CUR_SZ as usize * 4 * CUR_N;
+        unsafe {
+            let fd = libc::memfd_create(c"ronsole-cursor".as_ptr(), libc::MFD_CLOEXEC);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let fd = OwnedFd::from_raw_fd(fd);
+            if libc::ftruncate(fd.as_raw_fd(), cap as libc::off_t) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                cap,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            );
+            if p == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            draw_cursors(std::slice::from_raw_parts_mut(p.cast::<u32>(), cap / 4));
+            let pool = shm.create_pool(fd.as_fd(), cap as i32, qh, ());
+            let region = CUR_SZ as usize * CUR_SZ as usize * 4;
+            let buf: [_; CUR_N] = std::array::from_fn(|i| {
+                pool.create_buffer(
+                    (i * region) as i32,
+                    CUR_SZ,
+                    CUR_SZ,
+                    CUR_SZ * 4,
+                    wl_shm::Format::Argb8888,
+                    qh,
+                    (),
+                )
+            });
+            let surface: [_; CUR_N] = std::array::from_fn(|i| {
+                let s = compositor.create_surface(qh, ());
+                s.attach(Some(&buf[i]), 0, 0);
+                s.commit();
+                s
+            });
+            // the fd can go: the pool and the mapping keep the memfd alive
+            drop(fd);
+            Ok(FbCursors { pool, buf, surface, ptr: p.cast(), cap })
+        }
+    }
+}
+
+impl Drop for FbCursors {
+    fn drop(&mut self) {
+        for b in &self.buf {
+            b.destroy();
+        }
+        for s in &self.surface {
+            s.destroy();
+        }
+        self.pool.destroy();
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.cap);
+        }
+    }
+}
+
+/// The silhouette of cursor `i`: 0 arrow, 1 ↕, 2 ↔, 3 ↖↘, 4 ↗↙.
+fn cursor_mask(i: usize) -> [[bool; 24]; 24] {
+    let mut m = [[false; 24]; 24];
+    match i {
+        0 => {
+            for (y, row) in ARROW.iter().enumerate() {
+                for (x, c) in row.bytes().enumerate() {
+                    m[y + 2][x + 2] = c == b'X';
+                }
+            }
+        }
+        // a double-headed arrow: heads of 7 rows, a 3 px stem between
+        1 => {
+            for k in 0..=6 {
+                for x in 12 - k..=12 + k {
+                    m[k as usize][x as usize] = true;
+                    m[(23 - k) as usize][x as usize] = true;
+                }
+            }
+            for row in &mut m[7..=16] {
+                row[11..=13].fill(true);
+            }
+        }
+        2 => {
+            for k in 0..=6 {
+                for y in 12 - k..=12 + k {
+                    m[y as usize][k as usize] = true;
+                    m[y as usize][(23 - k) as usize] = true;
+                }
+            }
+            for row in &mut m[11..=13] {
+                row[7..=16].fill(true);
+            }
+        }
+        // diagonal: a triangular head at each end whose width grows with the
+        // distance from the tip (along the diagonal), plus a narrow stem
+        3 => {
+            // tips at (2,2) and (21,21): s = x+y runs along, d = |x-y| across
+            for (y, row) in m.iter_mut().enumerate() {
+                for (x, v) in row.iter_mut().enumerate() {
+                    let (s, d) = ((x + y) as i32, (x as i32 - y as i32).abs());
+                    *v = (4..=14).contains(&s) && 12 * d <= 5 * (s - 4)
+                        || (30..=42).contains(&s) && 12 * d <= 5 * (42 - s)
+                        || (10..=36).contains(&s) && d <= 1;
+                }
+            }
+        }
+        _ => {
+            // tips at (21,2) and (2,21): a = x-y runs along, p = x+y-23 across
+            for (y, row) in m.iter_mut().enumerate() {
+                for (x, v) in row.iter_mut().enumerate() {
+                    let (a, p) = (x as i32 - y as i32, x as i32 + y as i32 - 23);
+                    *v = (9..=19).contains(&a) && 12 * p.abs() <= 5 * (19 - a)
+                        || (-19..=-9).contains(&a) && 12 * p.abs() <= 5 * (19 + a)
+                        || p.abs() <= 1 && a.abs() <= 11;
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Paint every cursor: white shape, black outline around it, rest transparent.
+fn draw_cursors(px: &mut [u32]) {
+    let s = CUR_SZ as usize;
+    for i in 0..CUR_N {
+        let m = cursor_mask(i);
+        let base = i * s * s;
+        for y in 0..s {
+            for x in 0..s {
+                let at = |x: usize, y: usize| m.get(y).is_some_and(|r| r.get(x).copied().unwrap_or(false));
+                let lit = at(x, y);
+                let outline = !lit
+                    && (at(x.wrapping_sub(1), y) || at(x + 1, y) || at(x, y.wrapping_sub(1)) || at(x, y + 1));
+                px[base + y * s + x] = match (lit, outline) {
+                    (true, _) => 0xFFFF_FFFF,
+                    (false, true) => 0xFF00_0000,
+                    _ => 0, // transparent: the memfd starts zeroed
+                };
+            }
+        }
+    }
+}
+
 struct App {
     conn: Connection,
     qh: QueueHandle<Self>,
     surface: wl_surface::WlSurface,
+    top: xt::XdgToplevel, // CSD: our titlebar buttons live in the tab bar
+    seat: wl_seat::WlSeat, // for the interactive move / resize requests
+    maximized: bool,       // toggles the maximize button's action
     shm: wl_shm::WlShm, // for re-creating the pool when the window shrinks
     buf: Buf,
     frame: Frame, // what the buffer / the screen shows
@@ -532,6 +737,13 @@ struct App {
 
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    // pointer image: cursor-shape-v1 when the compositor has it, else the
+    // bitmap cursors above
+    cursor_mgr: Option<WpCursorShapeManagerV1>,
+    cursor_dev: Option<WpCursorShapeDeviceV1>,
+    cursors: Option<FbCursors>,
+    enter_serial: u32, // serial of the last pointer enter, for set_cursor
+    cur_shape: u8,     // the shape currently set (255 = none yet)
     // system clipboard (copy / paste)
     data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     data_dev: Option<wl_data_device::WlDataDevice>,
@@ -619,7 +831,7 @@ impl App {
     }
 
     fn new_tab(&mut self) {
-        let area = Rect::new(0, TAB_H + 1, self.w, (self.h - TAB_H - 1).max(1));
+        let area = self.panes_area();
         let cols = (area.w / font::CELL_W).max(2) as usize;
         let rows = (area.h / font::CELL_H).max(1) as usize;
         // The new shell starts in the same directory and sets the same title
@@ -741,12 +953,22 @@ impl App {
 
     // geometry ----------------------------------------------------------
 
+    /// The panes' rectangle: inside the window border, under the tab bar
+    /// and its separator line.
+    fn panes_area(&self) -> Rect {
+        Rect::new(
+            BORDER,
+            BORDER + TAB_H + 1,
+            (self.w - 2 * BORDER).max(1),
+            (self.h - 2 * BORDER - TAB_H - 1).max(1),
+        )
+    }
+
     fn compute_layout(&mut self) {
         self.layout.clear();
         self.handles.clear();
         if let Some(tab) = self.tabs.get(self.active) {
-            let area = Rect::new(0, TAB_H + 1, self.w, (self.h - TAB_H - 1).max(1));
-            layout_node(&tab.root, area, &mut self.layout, &mut self.handles, &mut Vec::new());
+            layout_node(&tab.root, self.panes_area(), &mut self.layout, &mut self.handles, &mut Vec::new());
         }
     }
 
@@ -855,6 +1077,11 @@ impl App {
 
         if full {
             c.rect(0, 0, w, h, font::BG_TERM);
+            // the accent border that replaces the server-side frame
+            c.rect(0, 0, w, BORDER, ACCENT);
+            c.rect(0, h - BORDER, w, BORDER, ACCENT);
+            c.rect(0, 0, BORDER, h, ACCENT);
+            c.rect(w - BORDER, 0, BORDER, h, ACCENT);
         }
         if full || frame.tabs != tab_key {
             self.draw_tab_bar(&mut c);
@@ -863,7 +1090,7 @@ impl App {
         if full {
             self.surface.damage(0, 0, w, h);
         } else if frame.tabs != tab_key {
-            self.surface.damage(0, 0, w, TAB_H + 1);
+            self.surface.damage(0, 0, w, TAB_H + BORDER + 1);
             damaged = true;
         }
 
@@ -995,28 +1222,44 @@ impl App {
             // tabs sit flush on the separator line; the active one grows one
             // pixel into it, so bar, tab and line read as one connected shape
             let th = if i == self.active { TAB_H + 1 } else { TAB_H };
-            rects.push(Rect::new(x, 0, tw, th));
+            rects.push(Rect::new(x, BORDER, tw, th));
             x += tw + 4;
         }
         let total = x;
 
-        let fits = 8 + total + 2 + 26 + 8 <= self.w;
+        // window buttons (minimize, maximize, close) hug the right border
+        let (bw, bh) = (26, TAB_H - 10);
+        let close_x = self.w - BORDER - 5 - bw;
+        let max_x = close_x - bw - 4;
+        let min_x = max_x - bw - 4;
+        let fits = 8 + total + 2 + bw + 8 <= min_x;
+        let plus_x = if fits { 8 + total + 2 } else { min_x - bw - 4 };
         let strip = if fits {
-            Rect::new(8, 0, total, TAB_H + 1)
+            Rect::new(8, BORDER, total, TAB_H + 1)
         } else {
-            Rect::new(30, 0, (self.w - 90).max(1), TAB_H + 1) // room for < > +
+            // room for <, + and the window buttons
+            Rect::new(31, BORDER, (plus_x - 61).max(1), TAB_H + 1)
         };
-        let plus_x = if fits { 8 + total + 2 } else { self.w - 30 };
 
+        let (px, py) = (self.ppx, self.ppy);
         let bar = &mut self.tab_bar;
+        bar.win = [
+            Rect::new(min_x, BORDER + 5, bw, bh),
+            Rect::new(max_x, BORDER + 5, bw, bh),
+            Rect::new(close_x, BORDER + 5, bw, bh),
+        ];
+        bar.win_hover = bar.win.map(|r| r.hit(px, py));
         bar.strip = strip;
-        bar.plus = Rect::new(plus_x, 5, 26, TAB_H - 10);
+        bar.plus = Rect::new(plus_x, BORDER + 5, bw, bh);
         bar.arrows = (!fits).then(|| {
-            [Rect::new(4, 5, 22, TAB_H - 10), Rect::new(self.w - 56, 5, 22, TAB_H - 10)]
+            [
+                Rect::new(BORDER + 4, BORDER + 5, 22, bh),
+                Rect::new(plus_x - 26, BORDER + 5, 22, bh),
+            ]
         });
-        bar.plus_hover = bar.plus.hit(self.ppx, self.ppy);
+        bar.plus_hover = bar.plus.hit(px, py);
         bar.arrows_hover = match bar.arrows {
-            Some([l, r]) => [l.hit(self.ppx, self.ppy), r.hit(self.ppx, self.ppy)],
+            Some([l, r]) => [l.hit(px, py), r.hit(px, py)],
             None => [false, false],
         };
         bar.max_scroll = (total - 4 - strip.w).max(0);
@@ -1041,13 +1284,16 @@ impl App {
             })
             .filter(|&i| i != self.active);
 
-        (self.w, self.active, bar.hover, bar.scroll, bar.max_scroll, self.tabs.len(), bar.plus_hover, bar.arrows_hover)
+        (self.w, self.active, bar.hover, bar.scroll, bar.max_scroll, self.tabs.len(), bar.plus_hover, bar.arrows_hover, bar.win_hover)
             .hash(&mut hasher);
         hasher.finish()
     }
 
     fn tab_hit(&self, x: i32, y: i32) -> Option<Hit> {
         let bar = &self.tab_bar;
+        if let Some(i) = bar.win.iter().position(|r| r.hit(x, y)) {
+            return Some(Hit::Win(i));
+        }
         if bar.plus.hit(x, y) {
             return Some(Hit::NewTab);
         }
@@ -1078,11 +1324,11 @@ impl App {
     }
 
     fn draw_tab_bar(&self, c: &mut Canvas) {
-        c.rect(0, 0, self.w, TAB_H, TAB_BG);
+        c.rect(BORDER, BORDER, self.w - 2 * BORDER, TAB_H, TAB_BG);
         // the separator first: the active tab is drawn over it and connects
-        c.rect(0, TAB_H, self.w, 1, SEP);
+        c.rect(BORDER, BORDER + TAB_H, self.w - 2 * BORDER, 1, SEP);
         let bar = &self.tab_bar;
-        let ty = (TAB_H - font::GH) / 2; // the text row, the same in every tab
+        let ty = BORDER + (TAB_H - font::GH) / 2; // the text row, the same in every tab
 
         c.set_clip(Some(bar.strip));
         for (i, &r) in bar.tabs.iter().enumerate() {
@@ -1112,7 +1358,9 @@ impl App {
             c.text(r.x + 7, ty, shown, txt);
             if self.tabs.len() > 1 {
                 let xr = tab_close_rect(r);
-                c.text(xr.x + 2, xr.y + (xr.h - font::GH) / 2, "X", if active || hovered { txt } else { MUT });
+                let xc = if active || hovered { txt } else { MUT };
+                // the bitmap X icon, not the letter
+                c.glyph(xr.x + (xr.w - font::GW) / 2, xr.y + (xr.h - font::GH) / 2, 0xE000, xc, false);
             }
         }
         c.set_clip(None);
@@ -1129,6 +1377,11 @@ impl App {
         }
         c.round_rect(bar.plus, 6, if bar.plus_hover { HOVER } else { font::BG_TERM });
         c.text_center(bar.plus, "+", WHITE);
+        // minimize / maximize / close: the same look as the + button
+        for (i, &r) in bar.win.iter().enumerate() {
+            c.round_rect(r, 6, if bar.win_hover[i] { HOVER } else { font::BG_TERM });
+            c.text_center(r, WIN_LABELS[i], WHITE);
+        }
     }
 
     /// The "cols×rows" bubble shown while the window is being resized.
@@ -1194,40 +1447,123 @@ impl App {
             self.dirty = true;
             return;
         }
-        self.update_tab_bar();
-        match self.tab_hit(x, y) {
-            Some(Hit::Tab(i)) => {
-                self.active = i.min(self.tabs.len().saturating_sub(1));
-                self.follow_tab = true;
-                self.relayout();
-            }
-            Some(Hit::TabX(i)) => self.close_tab(i),
-            Some(Hit::NewTab) => self.new_tab(),
-            Some(Hit::ScrollTabs(dx)) => self.scroll_tabs(dx),
-            None => {
-                if let Some(id) = self.pane_at(x, y) {
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        tab.focus = id;
-                    }
-                    self.start_selection(id, x, y);
-                } else if let Some((_, vert, path, plen)) =
-                    self.handles.iter().find(|(r, _, _, _)| r.hit(x, y)).cloned()
-                {
-                    let start = if vert { y } else { x };
-                    let start_ratio = self
-                        .tabs
-                        .get(self.active)
-                        .and_then(|t| t.root.node_ref(&path))
-                        .and_then(|n| match n {
-                            Node::Split { ratio, .. } => Some(*ratio),
-                            _ => None,
-                        })
-                        .unwrap_or(500);
-                    self.drag = Some(Drag { path, vert, start, start_ratio, plen });
+        // a click near the window edge resizes: there is no server frame
+        if let Some(edge) = self.resize_edge(x, y) {
+            self.top.resize(&self.seat, self.serial, edge);
+            return;
+        }
+        if y <= BORDER + TAB_H {
+            // the tab bar is the titlebar
+            self.update_tab_bar();
+            match self.tab_hit(x, y) {
+                Some(Hit::Tab(i)) => {
+                    self.active = i.min(self.tabs.len().saturating_sub(1));
+                    self.follow_tab = true;
+                    self.relayout();
                 }
+                Some(Hit::TabX(i)) => self.close_tab(i),
+                Some(Hit::NewTab) => self.new_tab(),
+                Some(Hit::ScrollTabs(dx)) => self.scroll_tabs(dx),
+                Some(Hit::Win(i)) => self.win_action(i),
+                // empty bar space: hand the drag to the compositor
+                None => self.top._move(&self.seat, self.serial),
             }
+            self.dirty = true;
+            return;
+        }
+        if let Some(id) = self.pane_at(x, y) {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.focus = id;
+            }
+            self.start_selection(id, x, y);
+        } else if let Some((_, vert, path, plen)) =
+            self.handles.iter().find(|(r, _, _, _)| r.hit(x, y)).cloned()
+        {
+            let start = if vert { y } else { x };
+            let start_ratio = self
+                .tabs
+                .get(self.active)
+                .and_then(|t| t.root.node_ref(&path))
+                .and_then(|n| match n {
+                    Node::Split { ratio, .. } => Some(*ratio),
+                    _ => None,
+                })
+                .unwrap_or(500);
+            self.drag = Some(Drag { path, vert, start, start_ratio, plen });
         }
         self.dirty = true;
+    }
+
+    /// The window buttons at the tab bar's right edge: 0 = minimize,
+    /// 1 = maximize, 2 = close.
+    fn win_action(&mut self, i: usize) {
+        match i {
+            0 => self.top.set_minimized(),
+            1 if self.maximized => self.top.unset_maximized(),
+            1 => self.top.set_maximized(),
+            _ => self.quit = true,
+        }
+    }
+
+    /// Which resize edge a click is on, if any (client-side decorations).
+    fn resize_edge(&self, x: i32, y: i32) -> Option<xt::ResizeEdge> {
+        let (l, r, t, b) = (
+            x < BORDER + RESIZE,
+            x >= self.w - BORDER - RESIZE,
+            y < BORDER + RESIZE,
+            y >= self.h - BORDER - RESIZE,
+        );
+        if !(l || r || t || b) {
+            return None;
+        }
+        Some(match (t, b, l, r) {
+            (true, _, true, _) => xt::ResizeEdge::TopLeft,
+            (true, _, _, true) => xt::ResizeEdge::TopRight,
+            (_, true, true, _) => xt::ResizeEdge::BottomLeft,
+            (_, true, _, true) => xt::ResizeEdge::BottomRight,
+            (true, _, _, _) => xt::ResizeEdge::Top,
+            (_, true, _, _) => xt::ResizeEdge::Bottom,
+            (_, _, true, _) => xt::ResizeEdge::Left,
+            (_, _, _, true) => xt::ResizeEdge::Right,
+            (false, false, false, false) => return None,
+        })
+    }
+
+    /// The pointer's shape for a position: a resize arrow at the window
+    /// edges, the plain arrow everywhere else.
+    fn cursor_at(&self, x: i32, y: i32) -> u8 {
+        match self.resize_edge(x, y) {
+            Some(xt::ResizeEdge::Top | xt::ResizeEdge::Bottom) => 1,
+            Some(xt::ResizeEdge::Left | xt::ResizeEdge::Right) => 2,
+            Some(xt::ResizeEdge::TopLeft | xt::ResizeEdge::BottomRight) => 3,
+            Some(xt::ResizeEdge::TopRight | xt::ResizeEdge::BottomLeft) => 4,
+            _ => 0,
+        }
+    }
+
+    /// Show cursor `shape` (see `cursor_at`) if it is not already shown.
+    fn update_cursor(&mut self, shape: u8) {
+        if shape == self.cur_shape {
+            return;
+        }
+        self.cur_shape = shape;
+        if let Some(dev) = &self.cursor_dev {
+            use wp_cursor_shape_device_v1::Shape;
+            let s = match shape {
+                1 => Shape::NResize,
+                2 => Shape::EResize,
+                3 => Shape::NwResize,
+                4 => Shape::NeResize,
+                _ => Shape::Default,
+            };
+            dev.set_shape(self.enter_serial, s);
+            return;
+        }
+        if let (Some(p), Some(fb)) = (self.pointer.as_ref(), self.cursors.as_ref()) {
+            let i = shape as usize % CUR_N;
+            let (hx, hy) = CUR_HOT[i];
+            p.set_cursor(self.enter_serial, Some(&fb.surface[i]), hx, hy);
+        }
     }
 
     fn start_selection(&mut self, id: u32, x: i32, y: i32) {
@@ -1301,10 +1637,11 @@ impl App {
     }
 
     fn on_motion(&mut self, x: i32, y: i32) {
-        let was_on_tabs = self.ppy <= TAB_H;
+        self.update_cursor(self.cursor_at(x, y));
+        let was_on_tabs = self.ppy <= BORDER + TAB_H;
         self.ppx = x;
         self.ppy = y;
-        if y <= TAB_H || was_on_tabs {
+        if y <= BORDER + TAB_H || was_on_tabs {
             // the tab hover tint: recompute, but redraw only when the hovered
             // thing actually changed. A redraw per motion event would keep a
             // frame permanently in flight, and the next real change — a new
@@ -1312,12 +1649,12 @@ impl App {
             // and show up late.
             let before = {
                 let b = &self.tab_bar;
-                (b.hover, b.plus_hover, b.arrows_hover)
+                (b.hover, b.plus_hover, b.arrows_hover, b.win_hover)
             };
             self.update_tab_bar();
             let after = {
                 let b = &self.tab_bar;
-                (b.hover, b.plus_hover, b.arrows_hover)
+                (b.hover, b.plus_hover, b.arrows_hover, b.win_hover)
             };
             if before != after {
                 self.dirty = true;
@@ -1470,7 +1807,7 @@ impl App {
         if notches == 0 {
             return;
         }
-        if self.ppy <= TAB_H {
+        if self.ppy <= BORDER + TAB_H {
             self.scroll_tabs(notches * TAB_STEP);
             return;
         }
@@ -2023,9 +2360,9 @@ delegate_noop!(App: ignore wl_surface::WlSurface);
 delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore wl_buffer::WlBuffer); // release is never sent for a re-attached buffer
-delegate_noop!(App: ignore ZxdgDecorationManagerV1);
-delegate_noop!(App: ignore ZxdgToplevelDecorationV1);
 delegate_noop!(App: ignore ZwpPrimarySelectionDeviceManagerV1);
+delegate_noop!(App: ignore WpCursorShapeManagerV1);
+delegate_noop!(App: ignore WpCursorShapeDeviceV1);
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 
 impl Dispatch<wl_callback::WlCallback, ()> for App {
@@ -2099,7 +2436,12 @@ impl Dispatch<xt::XdgToplevel, ()> for App {
     ) {
         match e {
             xt::Event::Close => app.quit = true,
-            xt::Event::Configure { width, height, .. } => app.pending = Some((width, height)),
+            xt::Event::Configure { width, height, states } => {
+                app.pending = Some((width, height));
+                // the state bytes decide what the maximize button does next
+                let maximized = u32::from(WEnum::Value(xt::State::Maximized)) as u8;
+                app.maximized = states.contains(&maximized);
+            }
             _ => {}
         }
     }
@@ -2119,7 +2461,11 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
         } = e
         {
             if caps.contains(wl_seat::Capability::Pointer) && app.pointer.is_none() {
-                app.pointer = Some(seat.get_pointer(qh, ()));
+                let ptr = seat.get_pointer(qh, ());
+                if let Some(mgr) = &app.cursor_mgr {
+                    app.cursor_dev = Some(mgr.get_pointer(&ptr, qh, ()));
+                }
+                app.pointer = Some(ptr);
             }
             if caps.contains(wl_seat::Capability::Keyboard) && app.keyboard.is_none() {
                 app.keyboard = Some(seat.get_keyboard(qh, ()));
@@ -2138,15 +2484,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         _: &QueueHandle<Self>,
     ) {
         match e {
-            wl_pointer::Event::Enter { surface_x, surface_y, .. } => {
+            wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
+                app.enter_serial = serial;
                 app.ppx = surface_x as i32;
                 app.ppy = surface_y as i32;
+                app.update_cursor(app.cursor_at(app.ppx, app.ppy));
                 app.dirty = true; // hover highlights follow the pointer in
             }
             wl_pointer::Event::Leave { .. } => {
                 // no link highlight or hover tint sticks once the pointer left
                 app.ppx = -1;
                 app.ppy = -1;
+                app.cur_shape = u8::MAX; // the next enter must set it again
                 let mut changed = false;
                 for &(id, _) in &app.layout {
                     if let Some(p) = app.panes.get(&id) {
@@ -2155,7 +2504,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         }
                     }
                 }
-                if changed || app.tab_bar.hover.is_some() || app.tab_bar.plus_hover {
+                if changed
+                    || app.tab_bar.hover.is_some()
+                    || app.tab_bar.plus_hover
+                    || app.tab_bar.win_hover != [false; 3]
+                {
                     app.dirty = true; // drop the hover tint too, if there was one
                 }
             }
@@ -2200,7 +2553,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             }
             // sideways scrolling only means something over the tab bar
             wl_pointer::Event::Axis { axis: WEnum::Value(axis), value, .. }
-                if axis == wl_pointer::Axis::VerticalScroll || app.ppy <= TAB_H =>
+                if axis == wl_pointer::Axis::VerticalScroll || app.ppy <= BORDER + TAB_H =>
             {
                 app.axis_px += value;
                 if ptr.version() < 5 {
@@ -2208,7 +2561,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 }
             }
             wl_pointer::Event::AxisValue120 { axis: WEnum::Value(axis), value120 }
-                if axis == wl_pointer::Axis::VerticalScroll || app.ppy <= TAB_H =>
+                if axis == wl_pointer::Axis::VerticalScroll || app.ppy <= BORDER + TAB_H =>
             {
                 app.axis_120 += value120;
             }
@@ -2440,6 +2793,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         libc::mallopt(libc::M_ARENA_MAX, 1);
     }
 
+    // a portable binary: on the first run (or after it moved) the menu entry,
+    // the icon and the uninstaller in ~/Documents are written — before the
+    // connection, so a double-clicked binary is integrated even if this
+    // launch later fails for other reasons
+    desktop::integrate();
+
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn)?;
     let qh = queue.handle();
@@ -2449,21 +2808,26 @@ fn main() -> Result<(), Box<dyn Error>> {
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=2, ())?;
     let base: wm::XdgWmBase = globals.bind(&qh, 1..=2, ())?;
     let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=8, ())?;
-    let decor = globals.bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ());
     let psm: Option<ZwpPrimarySelectionDeviceManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let ddm: Option<wl_data_device_manager::WlDataDeviceManager> = globals.bind(&qh, 1..=3, ()).ok();
+    // pointer shapes: the compositor's theme when it serves cursor-shape-v1,
+    // our own bitmaps otherwise
+    let cursor_mgr: Option<WpCursorShapeManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let cursors = match (&cursor_mgr, FbCursors::new(&shm, &compositor, &qh)) {
+        (Some(_), _) => None, // the protocol is there: it needs no bitmaps
+        (None, Ok(fb)) => Some(fb),
+        (None, Err(e)) => {
+            eprintln!("[ronsole] no cursor-shape and no fallback cursors: {e}");
+            None
+        }
+    };
+    // no xdg-decoration request: the window is decorated by us (see App)
 
     let surface = compositor.create_surface(&qh, ());
     let top = base.get_xdg_surface(&surface, &qh, ()).get_toplevel(&qh, ());
     top.set_app_id("ronsole".into());
     top.set_title("Ronsole".into());
     top.set_min_size(360, 240);
-    match &decor {
-        Ok(m) => {
-            m.get_toplevel_decoration(&top, &qh, ()).set_mode(Mode::ServerSide);
-        }
-        Err(_) => eprintln!("[ronsole] compositor has no xdg-decoration: no titlebar"),
-    }
 
     let timer_fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
     if timer_fd < 0 {
@@ -2497,6 +2861,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         conn: conn.clone(),
         qh,
         surface,
+        top,
+        seat: seat.clone(),
+        maximized: false,
         shm,
         buf,
         frame: Frame::default(),
@@ -2511,6 +2878,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         pending: None,
         pointer: None,
         keyboard: None,
+        cursor_mgr,
+        cursor_dev: None,
+        cursors,
+        enter_serial: 0,
+        cur_shape: u8::MAX,
         data_manager: ddm,
         data_dev: None,
         clip_source: None,
@@ -2689,6 +3061,38 @@ mod tests {
     fn long_pastes_are_chunked_without_loss() {
         let text = "ab€".repeat(5000);
         assert_eq!(pasted(&text, false), text.as_bytes());
+    }
+
+    #[test]
+    fn fallback_cursor_masks() {
+        let arrow = cursor_mask(0);
+        assert!(arrow[2][2]); // the tip is at the hotspot
+        assert!(!arrow[0][0]);
+        for i in 1..CUR_N {
+            let m = cursor_mask(i);
+            assert!(m[12][12], "cursor {i} is not centred");
+        }
+        let ns = cursor_mask(1);
+        assert!(ns[0][12] && ns[23][12] && !ns[0][11]);
+        let ew = cursor_mask(2);
+        assert!(ew[12][0] && ew[12][23] && !ew[11][0]);
+        let nwse = cursor_mask(3);
+        assert!(nwse[2][2] && nwse[21][21] && !nwse[2][21] && !nwse[21][2]);
+        let nesw = cursor_mask(4);
+        assert!(nesw[2][21] && nesw[21][2] && !nesw[2][2] && !nesw[21][21]);
+    }
+
+    #[test]
+    fn fallback_cursor_pixels() {
+        let s = CUR_SZ as usize;
+        let mut px = vec![0u32; s * s * CUR_N];
+        draw_cursors(&mut px);
+        for i in 0..CUR_N {
+            let region = &px[i * s * s..(i + 1) * s * s];
+            assert!(region.contains(&0xFFFF_FFFF), "cursor {i} has no white");
+            assert!(region.contains(&0xFF00_0000), "cursor {i} has no outline");
+            assert!(region.contains(&0), "cursor {i} has no transparency");
+        }
     }
 
 
