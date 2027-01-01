@@ -83,25 +83,31 @@ Install Rust using rustup:
 
 From the repository root:
 
-    cargo build --release
+```bash
+# Build Ronsole
+cargo build --release
 
-    mkdir -p "$HOME/.local/bin"
-    mkdir -p "$HOME/.local/share/applications"
+# Install the binary
+install -Dm755 target/release/Ronsole \
+    "$HOME/.local/bin/Ronsole"
 
-    install -Dm755 target/release/Ronsole \
-        "$HOME/.local/bin/Ronsole"
+# Install the desktop entry
+install -Dm644 packaging/ronsole.desktop \
+    "$HOME/.local/share/applications/ronsole.desktop"
+```
 
-    EXEC_PATH="$HOME/.local/bin/Ronsole"
-
-    sed "s|@EXEC_PATH@|$EXEC_PATH|g" \
-        packaging/ronsole.desktop \
-        > "$HOME/.local/share/applications/ronsole.desktop"
+**Note:** Make sure `~/.local/bin` is included in your system's `PATH` so your desktop environment can locate Ronsole.               
+If its not u can use `export PATH="$HOME/.local/bin:$PATH"`, use `echo "$PATH"` to check
 
 ### Uninstallation
 
-    rm -f "$HOME/.local/bin/Ronsole"
-    rm -f "$HOME/.local/share/applications/ronsole.desktop"
+```bash
+# Remove the binary
+rm -f "$HOME/.local/bin/Ronsole"
 
+# Remove the desktop entry
+rm -f "$HOME/.local/share/applications/ronsole.desktop"
+```
 
 ## Verify Dependencies
 Check that Rust and Cargo are installed:
@@ -121,22 +127,6 @@ echo "$XDG_SESSION_TYPE"
 The output should be:
 ```text
 wayland
-```
-
-## Building
-Clone the repository and enter its directory:
-```sh
-git clone <repository-url>
-cd Ronsole
-```
-Build:
-```sh
-cargo build --release
-```
-The compiled binary will be located at:
-
-```text
-target/release/Ronsole
 ```
 
 ## Running
