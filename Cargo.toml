@@ -8,7 +8,7 @@ description = "Lightweight Wayland terminal emulator with a bitmap font and tabs
 [dependencies]
 libc = "0.2.192"
 wayland-client = "0.31.15"
-wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable", "staging"] }
 
 [profile.release]
 opt-level = 3
