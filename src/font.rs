@@ -1,10 +1,8 @@
 //! 7x13 bitmap font plus the software drawing primitives used by everything else.
-//! Glyphs are the X11 "misc-fixed" 7x13 face (public domain), except the check
-//! mark, which that font lacks. A cell is exactly 7x13 pixels (10pt at 96 DPI);
+//! A cell is exactly 7x13 pixels (10pt at 96 DPI);
 //! the letter spacing is part of the glyph (the rightmost column stays empty).
 //! Row layout (13 rows, 7 bits wide, bit 6 = leftmost pixel): the baseline is
 //! the bottom of row 10, rows 11..12 are the descender zone.
-//!
 //! All tables are read-only constants: nothing is built or allocated at startup.
 //! Bold widens strokes by 1 px without closing gaps and stays inside the
 //! cell, which keeps the advance (and therefore the monospace grid) intact.
@@ -295,9 +293,7 @@ TOFU, // 0x9f
 const TOFU: [u8; 13] = [0x00,0x00,0x3E,0x22,0x22,0x22,0x22,0x22,0x22,0x22,0x3E,0x00,0x00];
 
 /// Glyphs at or above U+0100: box drawing, block elements, arrows and the
-/// other symbols a terminal meets. A `match` compiles to a jump table, so this
-/// is O(1) instead of the ~110-entry linear scan the old table needed for every
-/// drawn cell that is >= U+2560 but not procedural (✓, arrows, π, °, ...).
+/// other symbols a terminal meets. A `match` compiles to a jump table, so this is O(1)
 #[rustfmt::skip]
 fn extra_glyph(ch: u32) -> Option<&'static [u8; 13]> {
     Some(match ch {
@@ -703,11 +699,23 @@ impl<'a> Canvas<'a> {
         self.glyph_bits(x, y, glyph(ch), c, bold);
     }
 
-    /// One half or all of a double-size cell: the glyph is drawn at normal size
-    /// into a scratch cell, then each pixel is copied 2 wide and `sy` high.
-    /// Only rows inside `clip` are written, which cuts a tall glyph in two.
+    /// One half or all of a double-size cell, or any scaled cell: the glyph is
+    /// drawn at normal size into a scratch cell, then each pixel is copied
+    /// `sx` wide and `sy` high. Only rows inside `clip` are written, which
+    /// cuts a tall glyph in two.
     #[allow(clippy::too_many_arguments)]
-    pub fn glyph_stretched(&mut self, x: i32, y: i32, ch: u32, c: u32, bg: u32, bold: bool, sy: i32, clip: Rect) {
+    pub fn glyph_stretched(
+        &mut self,
+        x: i32,
+        y: i32,
+        ch: u32,
+        c: u32,
+        bg: u32,
+        bold: bool,
+        sx: i32,
+        sy: i32,
+        clip: Rect,
+    ) {
         let mut cell = [bg; (CELL_W * CELL_H) as usize];
         Canvas::new(CELL_W, CELL_H, &mut cell).glyph(0, 0, ch, c, bold);
         for (i, &p) in cell.iter().enumerate() {
@@ -715,7 +723,7 @@ impl<'a> Canvas<'a> {
             let top = (y + gy * sy).max(clip.y);
             let bottom = (y + (gy + 1) * sy).min(clip.y + clip.h);
             if p != bg && bottom > top {
-                self.rect(x + gx * 2, top, 2, bottom - top, p);
+                self.rect(x + gx * sx, top, sx, bottom - top, p);
             }
         }
     }
@@ -926,6 +934,32 @@ mod tests {
     }
 
     #[test]
+    fn stretched_glyphs_scale_exactly() {
+        // 2x zoom: every lit glyph pixel becomes a 2x2 block, nothing else
+        const W: i32 = 16;
+        const H: i32 = 32;
+        for ch in [b'A' as u32, b'~' as u32, 0x2500, 0x2588] {
+            let (mut a, mut b) = (vec![0u32; (W * H) as usize], vec![0u32; (W * H) as usize]);
+            Canvas::new(W, H, &mut a).glyph(0, 0, ch, 7, false);
+            Canvas::new(W, H, &mut b).glyph_stretched(0, 0, ch, 7, 0, false, 2, 2, Rect::new(0, 0, W, H));
+            let (w, h) = (W as usize, H as usize);
+            let mut lit = 0;
+            for y in 0..h / 2 {
+                for x in 0..w / 2 {
+                    if a[y * w + x] == 7 {
+                        lit += 1;
+                        for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                            assert_eq!(b[(2 * y + dy) * w + 2 * x + dx], 7, "glyph {ch:#x} at {x},{y}");
+                        }
+                    }
+                }
+            }
+            assert!(lit > 0, "empty glyph {ch:#x}");
+            assert_eq!(b.iter().filter(|&&p| p == 7).count(), lit * 4, "glyph {ch:#x}");
+        }
+    }
+
+    #[test]
     fn simd_blend_matches_scalar() {
         let dst: Vec<u32> = (0..23u32).map(|i| i.wrapping_mul(0x9E37_79B9) | 0xFF00_0000).collect();
         for a in [0, 1, 64, 130, 150, 180, 192, 255, 256] {
@@ -946,6 +980,7 @@ mod tests {
         assert_eq!(quantize(255, 255, 255), 231);
         assert_eq!(quantize(0, 0, 0), 16);
     }
+
 
     #[test]
     fn quantize_is_exact_on_the_palette() {
