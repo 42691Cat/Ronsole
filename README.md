@@ -26,7 +26,6 @@ The following compositor protocols are recommended. Missing protocols are handle
 
 | Protocol | Functionality |
 |---|---|
-| `xdg-decoration` | Server-side window titlebar |
 | Primary selection | Middle-click paste |
 | Data device | System clipboard integration |
 
@@ -37,7 +36,19 @@ Ronsole uses the following shell selection order:
 3. `/bin/sh` as a fallback.
 For the intended experience, installing Fish is recommended.
 
-## Installation
+# Installation
+Install fish (recommended):
+```
+sudo apt install -y build-essential curl fish
+```
+And then grab the binary from releases and run it
+If ur system is ARM pick the ARM binary
+
+# Uninstalling
+To uninstall run the shell script ronsole-uninstall.sh
+This shell script is located in ur documents folder
+
+## Building from source
 
 ### Dependencies
 
@@ -86,27 +97,6 @@ From the repository root:
 ```bash
 # Build Ronsole
 cargo build --release
-
-# Install the binary
-install -Dm755 target/release/Ronsole \
-    "$HOME/.local/bin/Ronsole"
-
-# Install the desktop entry
-install -Dm644 packaging/ronsole.desktop \
-    "$HOME/.local/share/applications/ronsole.desktop"
-```
-
-**Note:** Make sure `~/.local/bin` is included in your system's `PATH` so your desktop environment can locate Ronsole.               
-If its not u can use `export PATH="$HOME/.local/bin:$PATH"`, use `echo "$PATH"` to check
-
-### Uninstallation
-
-```bash
-# Remove the binary
-rm -f "$HOME/.local/bin/Ronsole"
-
-# Remove the desktop entry
-rm -f "$HOME/.local/share/applications/ronsole.desktop"
 ```
 
 ## Verify Dependencies
@@ -148,12 +138,6 @@ Run Ronsole directly from the project directory:
 | `Ctrl + Tab` | Switch to next tab |
 | `Ctrl + Mouse Wheel` | Zoom in/out |
 | Right-click | Open context menu |
-
-## Running Tests
-Run the test suite:
-```sh
-cargo test
-```
 
 ## Troubleshooting
 
