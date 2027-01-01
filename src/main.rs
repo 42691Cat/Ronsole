@@ -43,7 +43,6 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface as xs, xdg_toplevel as xt, xdg_wm_base as wm};
 
 use font::{Canvas, Rect};
-use term::Term;
 
 // ui constants ----------------------------------------------------------
 
@@ -62,11 +61,10 @@ const KILL_GRACE: Duration = Duration::from_secs(1); // a HUP'd shell gets this 
 const FLASH: Duration = Duration::from_millis(800); // how long the size bubble stays
 const READ_BUF: usize = 1 << 16; // pty read batch: fewer wakeups per MB of output
 
-const TAB_BG: u32 = font::rgb(22, 22, 27);
+const ACCENT: u32 = font::rgb(30, 105, 125); // the selected tab and focus highlights
+const TAB_BG: u32 = font::BG_TERM; // same as the terminal: one continuous surface
 const SEP: u32 = font::rgb(38, 38, 46);
-const SURF: u32 = font::rgb(38, 38, 46);
-const ACCENT: u32 = font::rgb(30, 105, 125);
-const CYAN: u32 = font::rgb(85, 255, 255);
+const HOVER: u32 = font::rgb(52, 52, 62); // a tab or button under the pointer
 const WHITE: u32 = font::rgb(240, 240, 245);
 const DIM: u32 = font::rgb(190, 190, 200);
 const MUT: u32 = font::rgb(125, 125, 138);
@@ -329,13 +327,24 @@ struct TabBar {
     strip: Rect,             // visible part of the scrolling tab list
     tabs: Vec<Rect>,         // one per tab, may lie outside the strip
     plus: Rect,
+    plus_hover: bool,        // the + button under the pointer
     arrows: Option<[Rect; 2]>, // only when the tabs do not fit
+    arrows_hover: [bool; 2], // the < > buttons under the pointer
     scroll: i32,
     max_scroll: i32,
+    hover: Option<usize>,    // the tab under the pointer, if it is not active
 }
 
 fn tab_close_rect(r: Rect) -> Rect {
-    Rect::new(r.x + r.w - 17, r.y + 3, 15, r.h - 6)
+    Rect::new(r.x + r.w - 16, r.y + 6, 14, r.h - 12)
+}
+
+/// A rectangle with rounded top corners and square bottom ones: the tab
+/// shape, connected to the bar's separator line.
+fn top_round(c: &mut Canvas, r: Rect, col: u32) {
+    let k = 5.min(r.w / 2).min(r.h / 2);
+    c.round_rect(r, k, col);
+    c.rect(r.x, r.y + k, r.w, r.h - k, col); // square off the bottom
 }
 
 /// What the one frame buffer — and therefore the screen — currently shows, as
@@ -384,7 +393,6 @@ struct Mods {
 struct Pane {
     term: Arc<Mutex<term::Term>>,
     pty: pty::Pty,
-    used: bool, // the user has typed into it, so it cannot be handed out again
 }
 
 struct Tab {
@@ -565,7 +573,6 @@ struct App {
     acc_120: i32,
     mouse_held: Option<(u32, u8)>,
     mouse_cell: (usize, usize),
-    spare: Option<u32>,
     drag: Option<Drag>,
     sel_pane: Option<u32>,
     last_click: Option<(Instant, u32)>,
@@ -607,34 +614,28 @@ impl App {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.panes.insert(id, Pane { term, pty: p, used: false });
+        self.panes.insert(id, Pane { term, pty: p });
         Ok(id)
-    }
-
-    /// An untouched shell kept from a closed pane, or a fresh one.
-    fn take_pane(&mut self, cols: usize, rows: usize) -> io::Result<u32> {
-        match self.spare.take() {
-            Some(id) if self.panes.contains_key(&id) => Ok(id),
-            _ => self.spawn_pane(cols, rows),
-        }
-    }
-
-    /// Close a pane, keeping at most one never-used shell for the next tab.
-    fn retire_pane(&mut self, id: u32) {
-        let reusable = self.panes.get(&id).is_some_and(|p| !p.used);
-        if reusable && self.spare.is_none() {
-            self.spare = Some(id);
-        } else {
-            self.remove_pane(id);
-        }
     }
 
     fn new_tab(&mut self) {
         let area = Rect::new(0, TAB_H + 1, self.w, (self.h - TAB_H - 1).max(1));
         let cols = (area.w / font::CELL_W).max(2) as usize;
         let rows = (area.h / font::CELL_H).max(1) as usize;
-        match self.take_pane(cols, rows) {
+        // The new shell starts in the same directory and sets the same title
+        // as the current one: borrow that title now, so the tab is born at
+        // its final width. Otherwise it would appear as a narrow "fish"
+        // placeholder and visibly reflow when the real title arrives a moment
+        // later — a second frame of movement after the click.
+        let seed = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| self.panes.get(&t.focus))
+            .and_then(|p| p.term.lock().ok())
+            .and_then(|t| t.title.clone());
+        match self.spawn_pane(cols, rows) {
             Ok(id) => {
+                self.seed_title(id, seed);
                 self.tabs.push(Tab { root: Node::Leaf(id), focus: id });
                 self.active = self.tabs.len() - 1;
                 self.follow_tab = true;
@@ -642,6 +643,17 @@ impl App {
                 self.dirty = true;
             }
             Err(e) => eprintln!("[ronsole] failed to start shell: {e}"),
+        }
+    }
+
+    /// Give a freshly spawned pane its expected title (see `new_tab`).
+    fn seed_title(&mut self, id: u32, title: Option<Arc<str>>) {
+        if let Some(title) = title
+            && let Some(p) = self.panes.get(&id)
+            && let Ok(mut t) = p.term.lock()
+            && t.title.is_none()
+        {
+            t.title = Some(title);
         }
     }
 
@@ -662,7 +674,7 @@ impl App {
         let mut ids = Vec::new();
         tab.root.leaf_ids(&mut ids);
         for id in ids {
-            self.retire_pane(id);
+            self.remove_pane(id);
         }
         self.tabs.remove(ti);
         if self.tabs.is_empty() {
@@ -689,7 +701,7 @@ impl App {
         if self.tabs[ti].focus == id {
             self.tabs[ti].focus = self.tabs[ti].root.first_leaf();
         }
-        self.retire_pane(id);
+        self.remove_pane(id);
         if ti == self.active {
             self.relayout();
         }
@@ -701,9 +713,25 @@ impl App {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let fid = tab.focus;
         let Some((_, r)) = self.layout.iter().find(|(i, _)| *i == fid).copied() else { return };
-        let cols = (r.w / font::CELL_W).max(2) as usize;
-        let rows = ((r.h / font::CELL_H) / 2).max(1) as usize;
-        let Ok(nid) = self.take_pane(cols, rows) else { return };
+        // the new pane inherits the zoom and expected title of the pane it splits off
+        let (zoom, seed) = self
+            .panes
+            .get(&fid)
+            .and_then(|p| p.term.lock().ok())
+            .map_or((1, None), |t| (t.zoom, t.title.clone()));
+        let cw = font::CELL_W * zoom as i32;
+        let chh = font::CELL_H * zoom as i32;
+        let cols = (r.w / cw).max(2) as usize;
+        let rows = ((r.h / chh) / 2).max(1) as usize;
+        let Ok(nid) = self.spawn_pane(cols, rows) else { return };
+        {
+            let Some(p) = self.panes.get(&nid) else { return };
+            let Ok(mut t) = p.term.lock() else { return };
+            t.zoom = zoom;
+            if t.title.is_none() {
+                t.title = seed;
+            }
+        }
         let tab = &mut self.tabs[self.active];
         tab.root.replace_leaf(fid, nid, vert);
         tab.focus = fid;
@@ -722,25 +750,25 @@ impl App {
         }
     }
 
-    /// Recompute layout and resize every pane of the active tab.
+    /// Recompute layout and resize every pane of the active tab. Each pane's
+    /// terminal is sized with its own zoom level: 2x glyphs mean half the
+    /// columns and rows fit.
     fn relayout(&mut self) {
         self.compute_layout();
         for &(id, r) in &self.layout {
-            let cols = (r.w / font::CELL_W).max(2) as usize;
-            let rows = (r.h / font::CELL_H).max(1) as usize;
-            if let Some(p) = self.panes.get(&id) {
-                let need = {
-                    let mut t = p.term.lock().unwrap();
-                    if t.cols != cols || t.rows != rows {
-                        t.resize(cols, rows);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if need {
-                    pty::resize(p.pty.fd, cols, rows);
+            let Some(p) = self.panes.get(&id) else { continue };
+            let mut new_size = None;
+            {
+                let mut t = p.term.lock().unwrap();
+                let cols = (r.w / t.cell_w()).max(2) as usize;
+                let rows = (r.h / t.cell_h()).max(1) as usize;
+                if t.cols != cols || t.rows != rows {
+                    t.resize(cols, rows);
+                    new_size = Some((cols, rows));
                 }
+            }
+            if let Some((cols, rows)) = new_size {
+                pty::resize(p.pty.fd, cols, rows);
             }
         }
     }
@@ -846,14 +874,14 @@ impl App {
             let Some(Ok(mut t)) = self.panes.get(&id).map(|p| p.term.lock()) else { continue };
             let cursor_here = Some(id) == focus && self.focused;
             c.set_clip(Some(r));
-            let nband = Term::bands(r);
-            let vis_rows = (r.h / font::CELL_H).max(1) as usize;
+            let nband = t.bands(r);
+            let vis_rows = (r.h / t.cell_h()).max(1) as usize;
             // A plain scroll needs no per-band redraw: the pixels are moved up
             // wholesale and only the new bottom rows are drawn.
             if !full && t.view == 0 && t.scrolled > 0 {
                 let k = t.scrolled as usize;
                 if k < vis_rows {
-                    c.shift_up(r, k as i32 * font::CELL_H);
+                    c.shift_up(r, k as i32 * t.cell_h());
                     self.surface.damage(r.x, r.y, r.w, r.h);
                     damaged = true;
                     let end = slot + nband;
@@ -945,9 +973,10 @@ impl App {
 
     // tab bar -----------------------------------------------------------
 
+    /// Compact tab width: padding, the title, and room for the close X.
     fn tab_width(&self, title_chars: usize) -> i32 {
-        let close = if self.tabs.len() > 1 { 18 } else { 0 };
-        (24 + title_chars.min(100) as i32 * font::CELL_W + close).clamp(64, 240)
+        let close = if self.tabs.len() > 1 { 16 } else { 0 };
+        (16 + title_chars.min(100) as i32 * font::CELL_W + close).clamp(52, 240)
     }
 
     /// Lay out the tab bar and return a fingerprint of how it looks. Titles are
@@ -958,21 +987,24 @@ impl App {
         let mut rects = std::mem::take(&mut self.tab_bar.tabs);
         rects.clear();
         let mut x = 0; // position in the unscrolled list
-        for tab in &self.tabs {
+        for (i, tab) in self.tabs.iter().enumerate() {
             let term = self.panes.get(&tab.focus).and_then(|p| p.term.lock().ok());
             let title = term.as_ref().and_then(|t| t.title.as_deref()).unwrap_or("fish");
             title.hash(&mut hasher);
             let tw = self.tab_width(title.chars().count());
-            rects.push(Rect::new(x, 5, tw, TAB_H - 10));
+            // tabs sit flush on the separator line; the active one grows one
+            // pixel into it, so bar, tab and line read as one connected shape
+            let th = if i == self.active { TAB_H + 1 } else { TAB_H };
+            rects.push(Rect::new(x, 0, tw, th));
             x += tw + 4;
         }
         let total = x;
 
         let fits = 8 + total + 2 + 26 + 8 <= self.w;
         let strip = if fits {
-            Rect::new(8, 0, total, TAB_H)
+            Rect::new(8, 0, total, TAB_H + 1)
         } else {
-            Rect::new(30, 0, (self.w - 90).max(1), TAB_H) // room for < > +
+            Rect::new(30, 0, (self.w - 90).max(1), TAB_H + 1) // room for < > +
         };
         let plus_x = if fits { 8 + total + 2 } else { self.w - 30 };
 
@@ -982,6 +1014,11 @@ impl App {
         bar.arrows = (!fits).then(|| {
             [Rect::new(4, 5, 22, TAB_H - 10), Rect::new(self.w - 56, 5, 22, TAB_H - 10)]
         });
+        bar.plus_hover = bar.plus.hit(self.ppx, self.ppy);
+        bar.arrows_hover = match bar.arrows {
+            Some([l, r]) => [l.hit(self.ppx, self.ppy), r.hit(self.ppx, self.ppy)],
+            None => [false, false],
+        };
         bar.max_scroll = (total - 4 - strip.w).max(0);
         if self.follow_tab {
             if let Some(r) = rects.get(self.active) {
@@ -994,8 +1031,18 @@ impl App {
             r.x += strip.x - bar.scroll;
         }
         bar.tabs = rects;
+        // the tab under the pointer (if visible) gets a hover tint; the active
+        // one is excluded, its look does not change with the pointer
+        bar.hover = bar
+            .tabs
+            .iter()
+            .position(|r| {
+                r.hit(self.ppx, self.ppy) && r.x + r.w > bar.strip.x && r.x < bar.strip.x + bar.strip.w
+            })
+            .filter(|&i| i != self.active);
 
-        (self.w, self.active, bar.scroll, bar.max_scroll, self.tabs.len()).hash(&mut hasher);
+        (self.w, self.active, bar.hover, bar.scroll, bar.max_scroll, self.tabs.len(), bar.plus_hover, bar.arrows_hover)
+            .hash(&mut hasher);
         hasher.finish()
     }
 
@@ -1032,9 +1079,10 @@ impl App {
 
     fn draw_tab_bar(&self, c: &mut Canvas) {
         c.rect(0, 0, self.w, TAB_H, TAB_BG);
+        // the separator first: the active tab is drawn over it and connects
         c.rect(0, TAB_H, self.w, 1, SEP);
         let bar = &self.tab_bar;
-        let ty = |r: Rect| r.y + (r.h - font::GH) / 2;
+        let ty = (TAB_H - font::GH) / 2; // the text row, the same in every tab
 
         c.set_clip(Some(bar.strip));
         for (i, &r) in bar.tabs.iter().enumerate() {
@@ -1042,29 +1090,44 @@ impl App {
                 continue; // scrolled out of view
             }
             let active = i == self.active;
+            let hovered = bar.hover == Some(i);
+            // the selected tab wears the accent fill; a hovered one just a tint
+            let (fill, txt) = if active {
+                (ACCENT, WHITE)
+            } else if hovered {
+                (HOVER, WHITE)
+            } else {
+                (0, DIM)
+            };
+            if active || hovered {
+                top_round(c, r, fill);
+            }
             // room left for text after the padding and the close button
-            let room = r.w - 10 - if self.tabs.len() > 1 { 20 } else { 10 };
+            let room = r.w - 14 - if self.tabs.len() > 1 { 17 } else { 0 };
             let title = self.tab_title(i); // an Arc bump, no allocation
             let maxc = (room / font::CELL_W) as usize;
             // elide (and allocate) only when the title does not fit
             let elided = (title.chars().count() > maxc).then(|| elide_middle(&title, maxc));
             let shown: &str = elided.as_deref().unwrap_or(&title);
-            c.round_rect(r, 5, if active { ACCENT } else { SURF });
-            c.text(r.x + 10, ty(r), shown, if active { WHITE } else { DIM });
+            c.text(r.x + 7, ty, shown, txt);
             if self.tabs.len() > 1 {
                 let xr = tab_close_rect(r);
-                c.text(xr.x + 2, ty(xr), "X", if active { WHITE } else { MUT });
+                c.text(xr.x + 2, xr.y + (xr.h - font::GH) / 2, "X", if active || hovered { txt } else { MUT });
             }
         }
         c.set_clip(None);
 
         if let Some([left, right]) = bar.arrows {
-            for (r, label, on) in [(left, "<", bar.scroll > 0), (right, ">", bar.scroll < bar.max_scroll)] {
-                c.round_rect(r, 6, SURF);
+            let hov = bar.arrows_hover;
+            for (r, label, on, h) in [
+                (left, "<", bar.scroll > 0, hov[0]),
+                (right, ">", bar.scroll < bar.max_scroll, hov[1]),
+            ] {
+                c.round_rect(r, 6, if h { HOVER } else { font::BG_TERM });
                 c.text_center(r, label, if on { WHITE } else { MUT });
             }
         }
-        c.round_rect(bar.plus, 6, SURF);
+        c.round_rect(bar.plus, 6, if bar.plus_hover { HOVER } else { font::BG_TERM });
         c.text_center(bar.plus, "+", WHITE);
     }
 
@@ -1074,7 +1137,7 @@ impl App {
         let tw = s.chars().count() as i32 * font::CELL_W - 1;
         let r = Rect::new((self.w - tw - 24) / 2, (self.h - font::GH - 16) / 2, tw + 24, font::GH + 16);
         c.round_rect(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4), 6, font::CURSOR);
-        c.round_rect(r, 5, SURF);
+        c.round_rect(r, 5, font::BG_TERM);
         c.text_center(r, &s, WHITE);
     }
 
@@ -1097,8 +1160,8 @@ impl App {
 
     fn draw_menu(&self, c: &mut Canvas) {
         let Some(m) = self.menu_rect() else { return };
-        c.round_rect(Rect::new(m.x - 1, m.y - 1, m.w + 2, m.h + 2), 6, CYAN);
-        c.round_rect(m, 5, SURF);
+        c.round_rect(Rect::new(m.x - 1, m.y - 1, m.w + 2, m.h + 2), 6, font::CURSOR);
+        c.round_rect(m, 5, font::BG_TERM);
         for (i, item) in MENU_ITEMS.iter().enumerate() {
             let r = Self::menu_item_rect(m, i);
             let hov = r.hit(self.ppx, self.ppy);
@@ -1116,8 +1179,8 @@ impl App {
     }
 
     fn sel_row_at(&self, x: i32, y: i32, pane: Rect, t: &term::Term) -> (usize, usize) {
-        let col = (((x - pane.x) / font::CELL_W).max(0)) as usize;
-        let vis = (((y - pane.y) / font::CELL_H).max(0)) as usize;
+        let col = (((x - pane.x) / t.cell_w()).max(0)) as usize;
+        let vis = (((y - pane.y) / t.cell_h()).max(0)) as usize;
         let row = t.abs_row(vis);
         (if t.is_double(row) { col / 2 } else { col }, row)
     }
@@ -1193,14 +1256,24 @@ impl App {
             return;
         }
         if let Some(id) = self.sel_pane.take() {
+            let pane_rect = self.layout.iter().find(|(i, _)| *i == id).map(|(_, r)| *r);
             if let Some(p) = self.panes.get(&id) {
-                let text = p.term.lock().ok().and_then(|mut t| {
-                    // a plain click selects nothing
+                let mut text = None;
+                {
+                    let Ok(mut t) = p.term.lock() else { return };
                     if self.click_only {
+                        // a plain click selects nothing — but it opens a URL
+                        if let Some(url) = pane_rect.and_then(|r| {
+                            let (col, row) = self.sel_row_at(self.ppx, self.ppy, r, &t);
+                            t.url_at(col, row)
+                        }) {
+                            pty::open_url(&url);
+                        }
                         t.sel_clear();
+                    } else {
+                        text = t.sel_text();
                     }
-                    t.sel_text()
-                });
+                }
                 if let Some(s) = text {
                     self.set_primary(s);
                 }
@@ -1209,9 +1282,48 @@ impl App {
         }
     }
 
+    /// Underline the URL under the pointer (if any) in the pane it is over.
+    fn update_links(&mut self, x: i32, y: i32) {
+        let mut changed = false;
+        for &(id, r) in &self.layout {
+            let Some(p) = self.panes.get(&id) else { continue };
+            let Ok(mut t) = p.term.lock() else { continue };
+            if r.hit(x, y) {
+                let (col, row) = self.sel_row_at(x, y, r, &t);
+                changed |= t.set_link(col, row);
+            } else {
+                changed |= t.clear_link();
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+    }
+
     fn on_motion(&mut self, x: i32, y: i32) {
+        let was_on_tabs = self.ppy <= TAB_H;
         self.ppx = x;
         self.ppy = y;
+        if y <= TAB_H || was_on_tabs {
+            // the tab hover tint: recompute, but redraw only when the hovered
+            // thing actually changed. A redraw per motion event would keep a
+            // frame permanently in flight, and the next real change — a new
+            // tab appearing, say — would wait on the compositor's callback
+            // and show up late.
+            let before = {
+                let b = &self.tab_bar;
+                (b.hover, b.plus_hover, b.arrows_hover)
+            };
+            self.update_tab_bar();
+            let after = {
+                let b = &self.tab_bar;
+                (b.hover, b.plus_hover, b.arrows_hover)
+            };
+            if before != after {
+                self.dirty = true;
+            }
+        }
+        self.update_links(x, y);
         if self.drag.is_none() && self.sel_pane.is_none() {
             self.forward_motion();
         }
@@ -1250,8 +1362,10 @@ impl App {
 
     fn cell_in(&self, id: u32, x: i32, y: i32) -> Option<(usize, usize)> {
         let (_, r) = self.layout.iter().find(|(i, _)| *i == id)?;
-        let col = ((x - r.x) / font::CELL_W).clamp(0, (r.w / font::CELL_W - 1).max(0));
-        let row = ((y - r.y) / font::CELL_H).clamp(0, (r.h / font::CELL_H - 1).max(0));
+        let zoom = self.panes.get(&id).and_then(|p| p.term.lock().ok()).map_or(1, |t| t.zoom) as i32;
+        let (cw, chh) = (font::CELL_W * zoom, font::CELL_H * zoom);
+        let col = ((x - r.x) / cw).clamp(0, (r.w / cw - 1).max(0));
+        let row = ((y - r.y) / chh).clamp(0, (r.h / chh - 1).max(0));
         Some((col as usize, row as usize))
     }
 
@@ -1266,7 +1380,6 @@ impl App {
         let Ok(t) = p.term.lock() else { return };
         let report = t.mouse_report(button + mods, col, row, release);
         drop(t);
-        p.used = true;
         pty::write_all(p.pty.fd, &report);
         self.mouse_cell = (col, row);
     }
@@ -1332,6 +1445,26 @@ impl App {
         self.wheel(notches);
     }
 
+    /// Set a pane's zoom level (1 = normal, 2 = double) and follow through:
+    /// terminal grid, pty size, a clean frame and the size bubble.
+    fn set_zoom(&mut self, id: u32, zoom: u8) {
+        let changed = self
+            .panes
+            .get(&id)
+            .and_then(|p| p.term.lock().ok())
+            .is_some_and(|mut t| std::mem::replace(&mut t.zoom, zoom) != zoom);
+        if !changed {
+            return;
+        }
+        self.relayout();
+        self.frame.valid = false; // band rects change size: redraw everything
+        let dims = self.panes.get(&id).and_then(|p| p.term.lock().ok()).map(|t| (t.cols, t.rows));
+        if let Some(d) = dims {
+            self.flash = Some((d.0, d.1, Instant::now()));
+        }
+        self.dirty = true;
+    }
+
     /// Positive notches scroll down, towards the newest output.
     fn wheel(&mut self, notches: i32) {
         if notches == 0 {
@@ -1345,6 +1478,12 @@ impl App {
             .pane_at(self.ppx, self.ppy)
             .or_else(|| self.tabs.get(self.active).map(|t| t.focus));
         let Some(id) = id else { return };
+        // ctrl+wheel switches between 1x and 2x glyphs, like other terminals:
+        // scrolling up enlarges, scrolling down shrinks back
+        if self.mods.ctrl {
+            self.set_zoom(id, if notches < 0 { 2 } else { 1 });
+            return;
+        }
         if self.mouse_mode(id) != 0 && !self.mods.shift {
             for _ in 0..notches.unsigned_abs() {
                 self.send_mouse(id, if notches > 0 { 65 } else { 64 }, false);
@@ -1361,7 +1500,6 @@ impl App {
                 (false, true) => b"\x1bOA",
             };
             drop(t);
-            p.used = true;
             pty::write_all(p.pty.fd, &seq.repeat(3 * notches.unsigned_abs() as usize));
         } else {
             t.scroll(-3 * notches);
@@ -1448,7 +1586,6 @@ impl App {
         if text.is_empty() {
             return;
         }
-        self.mark_used();
         let Some(p) = self.focused_pane() else { return };
         let bracketed = p.term.lock().map(|t| t.bracketed()).unwrap_or(false);
         let fd = p.pty.fd;
@@ -1481,15 +1618,7 @@ impl App {
 
     // keyboard ----------------------------------------------------------
 
-    fn mark_used(&mut self) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
-        if let Some(p) = self.panes.get_mut(&tab.focus) {
-            p.used = true;
-        }
-    }
-
     fn send_to_focus(&mut self, b: &[u8]) {
-        self.mark_used();
         let Some(tab) = self.tabs.get(self.active) else { return };
         let Some(p) = self.panes.get(&tab.focus) else { return };
         pty::write_all(p.pty.fd, b);
@@ -1547,6 +1676,13 @@ impl App {
                 };
                 self.follow_tab = true;
                 self.relayout();
+            }
+            return true;
+        }
+        if ctrl && !shift && code == 11 {
+            // ctrl+0: back to 1x glyphs
+            if let Some(id) = self.tabs.get(self.active).map(|t| t.focus) {
+                self.set_zoom(id, 1);
             }
             return true;
         }
@@ -1799,9 +1935,6 @@ impl App {
                 if n < 0 && e.kind() == io::ErrorKind::WouldBlock {
                     break; // drained
                 }
-                if self.spare == Some(id) {
-                    self.spare = None; // first, so it cannot be kept as the spare
-                }
                 self.remove_pane(id);
                 self.close_pane(id);
                 self.dirty = true;
@@ -2008,6 +2141,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             wl_pointer::Event::Enter { surface_x, surface_y, .. } => {
                 app.ppx = surface_x as i32;
                 app.ppy = surface_y as i32;
+                app.dirty = true; // hover highlights follow the pointer in
+            }
+            wl_pointer::Event::Leave { .. } => {
+                // no link highlight or hover tint sticks once the pointer left
+                app.ppx = -1;
+                app.ppy = -1;
+                let mut changed = false;
+                for &(id, _) in &app.layout {
+                    if let Some(p) = app.panes.get(&id) {
+                        if let Ok(mut t) = p.term.lock() {
+                            changed |= t.clear_link();
+                        }
+                    }
+                }
+                if changed || app.tab_bar.hover.is_some() || app.tab_bar.plus_hover {
+                    app.dirty = true; // drop the hover tint too, if there was one
+                }
             }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
                 app.on_motion(surface_x as i32, surface_y as i32);
@@ -2397,7 +2547,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         acc_120: 0,
         mouse_held: None,
         mouse_cell: (0, 0),
-        spare: None,
         drag: None,
         sel_pane: None,
         last_click: None,
@@ -2541,4 +2690,6 @@ mod tests {
         let text = "ab€".repeat(5000);
         assert_eq!(pasted(&text, false), text.as_bytes());
     }
+
+
 }
