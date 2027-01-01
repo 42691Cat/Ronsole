@@ -25,6 +25,8 @@ const MAX_OSC: usize = 512 * 1024; // longest OSC (52 clipboard); longer ones ar
 const OSC_KEEP: usize = 512; // parser buffer kept between sequences; titles fit in this
 // compaction kicks in when the evicted runs are a large share of the slab
 const COMPACT_MIN: u32 = 1024;
+// top bit of a row version: every cell of the row equals its first cell
+const V_UNIFORM: u32 = 1 << 31;
 
 // attribute bits
 pub const A_BOLD: u8 = 1;
@@ -210,6 +212,8 @@ pub struct Term {
     pub title: Option<Arc<str>>, // shared, so hashing a tab title needs no allocation
     pub resp: Vec<u8>, // replies the app must write to the pty
     pub clip: Option<String>, // OSC 52 payload
+    pub zoom: u8, // glyph scale: 1 = normal, 2 = ctrl+wheel zoom
+    link: Option<(usize, usize, usize)>, // URL under the pointer: line, first col, last col
     // parser
     st: St,
     params: [u32; 16],
@@ -262,6 +266,8 @@ impl Term {
             title: None,
             resp: Vec::new(),
             clip: None,
+            zoom: 1,
+            link: None,
             st: St::Ground,
             params: [0; 16],
             npar: 0,
@@ -285,7 +291,7 @@ impl Term {
     /// A fresh row-content version: band keys are versions, not cell hashes.
     fn bump(&mut self) -> u32 {
         let v = self.ctr;
-        self.ctr = self.ctr.wrapping_add(1);
+        self.ctr = (self.ctr + 1) & !V_UNIFORM;
         v
     }
 
@@ -688,9 +694,7 @@ impl Term {
             b'I' => self.reverse_linefeed(),
             b'J' => {
                 self.el(self.x, self.cols);
-                for y in self.y + 1..self.rows {
-                    self.erase_line(y);
-                }
+                self.erase_lines(self.y + 1..self.rows);
             }
             b'K' => self.el(self.x, self.cols),
             b'Y' => self.st = St::Vt52Row,
@@ -776,10 +780,13 @@ impl Term {
             && let Some(h) = self.hist.pop_front()
         {
             self.dead += h.runs;
-            // keep the selection on the same text
+            // keep the selection and the link highlight on the same text
             if let Some((a, b)) = &mut self.sel {
                 a.1 = a.1.saturating_sub(1);
                 b.1 = b.1.saturating_sub(1);
+            }
+            if let Some(l) = &mut self.link {
+                l.0 = l.0.saturating_sub(1);
             }
         }
         self.hist.push_back(HistRow {
@@ -804,10 +811,13 @@ impl Term {
     }
 
     fn clear_row(&self, v: u32, r: &mut Row) {
-        r.c.fill(Cell::blank(self.fg, self.bg)); // len is already `cols`
+        let blank = Cell::blank(self.fg, self.bg);
+        if r.ver & V_UNIFORM == 0 || r.c[0] != blank {
+            r.c.fill(blank); // len is already `cols`
+        }
         r.wrapped = false;
         r.size = L_SINGLE;
-        r.ver = v;
+        r.ver = v | V_UNIFORM;
         r.blink = false;
         r.wide = false;
     }
@@ -888,6 +898,7 @@ impl Term {
         self.y = 0;
         self.tabs = (0..self.cols).map(|i| i % 8 == 0).collect();
         self.sel = None;
+        self.link = None;
         self.scrolled = 0;
         self.soft_reset();
         self.modes = M_WRAP | M_CURSOR;
@@ -997,21 +1008,13 @@ impl Term {
                         } else {
                             self.el(self.x, self.cols);
                         }
-                        for y in self.y + 1..self.rows {
-                            self.erase_line(y);
-                        }
+                        self.erase_lines(self.y + 1..self.rows);
                     }
                     1 => {
-                        for y in 0..self.y {
-                            self.erase_line(y);
-                        }
+                        self.erase_lines(0..self.y);
                         self.el(0, self.x + 1);
                     }
-                    2 => {
-                        for y in 0..self.rows {
-                            self.erase_line(y);
-                        }
-                    }
+                    2 => self.erase_lines(0..self.rows),
                     3 => {
                         // scrollback only, as in xterm
                         self.hist.clear();
@@ -1020,6 +1023,7 @@ impl Term {
                         self.dead = 0;
                         self.view = 0;
                         self.sel = None;
+                        self.link = None;
                         trim_heaps();
                     }
                     _ => {}
@@ -1027,26 +1031,18 @@ impl Term {
             }
             b'K' => {
                 self.wrap_next = false;
-                let m = self.par(0, 0);
-                match m {
+                match self.par(0, 0) {
                     0 => self.el(self.x, self.cols),
                     1 => self.el(0, self.x + 1),
                     _ => self.el(0, self.cols),
                 }
             }
-            b'L' => {
+            b'L' | b'M' => {
                 if self.y >= self.top && self.y <= self.bot {
+                    // insert blanks at the cursor line, or delete it
+                    let (from, to) = if f == b'L' { (self.bot, self.y) } else { (self.y, self.bot) };
                     for _ in 0..self.par(0, 1).min(self.bot - self.y + 1) {
-                        self.move_blank_row(self.bot, self.y);
-                    }
-                    self.x = 0;
-                    self.wrap_next = false;
-                }
-            }
-            b'M' => {
-                if self.y >= self.top && self.y <= self.bot {
-                    for _ in 0..self.par(0, 1).min(self.bot - self.y + 1) {
-                        self.move_blank_row(self.y, self.bot);
+                        self.move_blank_row(from, to);
                     }
                     self.x = 0;
                     self.wrap_next = false;
@@ -1112,14 +1108,10 @@ impl Term {
                 }
                 _ => {}
             },
-            b'c' => {
-                if self.par(0, 0) != 0 {
-                } else if self.privq == b'>' {
-                    self.resp.extend_from_slice(b"\x1b[>0;0;0c");
-                } else {
-                    self.resp.extend_from_slice(b"\x1b[?6c");
-                }
-            },
+            b'c' if self.par(0, 0) == 0 => {
+                let r: &[u8] = if self.privq == b'>' { b"\x1b[>0;0;0c" } else { b"\x1b[?6c" };
+                self.resp.extend_from_slice(r);
+            }
             // DECREQTPARM: no parity, 8 bits, 38400 baud
             b'x' => {
                 let p = self.par(0, 0);
@@ -1158,21 +1150,34 @@ impl Term {
         self.lines[y].size = L_SINGLE;
     }
 
+    fn erase_lines(&mut self, ys: std::ops::Range<usize>) {
+        for y in ys {
+            self.erase_line(y);
+        }
+    }
+
+    /// Blank cells `x0..x1` of row `y`. A row that is already blank in these
+    /// colours is not rewritten, and keeps its version so it is not redrawn.
     fn erase_row(&mut self, y: usize, x0: usize, x1: usize) {
+        let blank = Cell::blank(self.fg, self.bg);
+        let (x0, x1) = (x0.min(self.cols), x1.min(self.cols));
         let v = self.bump();
         let row = &mut self.lines[y];
-        if x1 >= self.cols {
+        if x1 == self.cols {
             row.wrapped = false;
         }
-        for cell in &mut row.c[x0.min(self.cols)..x1.min(self.cols)] {
-            *cell = Cell::blank(self.fg, self.bg);
+        if row.ver & V_UNIFORM != 0 && row.c[0] == blank {
+            return;
         }
+        row.c[x0..x1].fill(blank);
         row.ver = v;
+        if x1 - x0 == self.cols {
+            row.ver |= V_UNIFORM;
+        }
     }
 
     fn el(&mut self, x0: usize, x1: usize) {
-        let y = self.y;
-        self.erase_row(y, x0, x1);
+        self.erase_row(self.y, x0, x1);
     }
 
     fn sm_rm(&mut self, f: u8) {
@@ -1255,6 +1260,7 @@ impl Term {
 
     fn alt_screen(&mut self, on: bool) {
         self.sel = None;
+        self.link = None;
         self.scrolled = 0; // the swapped-in screen is fresh content
         if on {
             if self.modes & M_ALT == 0 {
@@ -1486,22 +1492,19 @@ impl Term {
         }
 
         // the re-wrapped rows are all new content as far as the keys care
-        let mut v = self.ctr;
-        for row in &mut self.lines {
-            row.ver = v;
-            v = v.wrapping_add(1);
+        for i in 0..self.lines.len() {
+            self.lines[i].ver = self.bump();
         }
-        for h in &mut self.hist {
-            h.ver = v;
-            v = v.wrapping_add(1);
+        for i in 0..self.hist.len() {
+            self.hist[i].ver = self.bump();
         }
-        self.ctr = v;
 
         self.cols = nc;
         self.rows = nr;
         self.top = 0;
         self.bot = nr - 1;
         self.sel = None;
+        self.link = None;
         self.view = self.view.min(self.hist.len());
         self.scrolled = 0; // reflowed rows are new content, not a pixel shift
         self.scratch.clear();
@@ -1575,14 +1578,48 @@ impl Term {
         (x.min(self.cols - 1), y.min(self.hist.len() + self.rows - 1))
     }
 
+    /// The last line with content on it and the last used column of that line.
+    /// Everything below or right of it is screen padding that no program ever
+    /// wrote — not text. In the alternate screen the scrollback behind it does
+    /// not count: it belongs to the main screen.
+    fn content_end(&mut self) -> Option<(usize, usize)> {
+        let first = if self.alt() { self.hist.len() } else { 0 };
+        let total = self.hist.len() + self.lines.len();
+        for y in (first..total).rev() {
+            let used = self.line(y).map_or(0, |l| used_len(l.cells));
+            if used > 0 {
+                return Some((y, used - 1));
+            }
+        }
+        None
+    }
+
+    /// A selection point clamped to actual content: never below the last
+    /// non-blank line and never past a line's last used column (a wrapped
+    /// line's whole width is content).
+    fn clamp_content(&mut self, x: usize, y: usize) -> (usize, usize) {
+        let (x, mut y) = self.clamp_pos(x, y);
+        let Some((ey, ex)) = self.content_end() else { return (x, y) };
+        if y > ey {
+            // below everything the programs ever printed: the end of it
+            return (ex, ey);
+        }
+        y = y.min(ey);
+        let cols = self.cols;
+        let end = self.line(y).map_or(0, |l| {
+            if l.wrapped { cols - 1 } else { used_len(l.cells).saturating_sub(1) }
+        });
+        (x.min(end), y)
+    }
+
     pub fn sel_begin(&mut self, x: usize, y: usize) {
-        let p = self.clamp_pos(x, y);
+        let p = self.clamp_content(x, y);
         self.sel = Some((p, p));
     }
 
     pub fn sel_extend(&mut self, x: usize, y: usize) {
         if let Some((a, _)) = self.sel {
-            self.sel = Some((a, self.clamp_pos(x, y)));
+            self.sel = Some((a, self.clamp_content(x, y)));
         } else {
             self.sel_begin(x, y);
         }
@@ -1594,7 +1631,7 @@ impl Term {
 
     /// Double-click: select the word at the cursor.
     pub fn sel_word(&mut self, x: usize, y: usize) {
-        let (x, y) = self.clamp_pos(x, y);
+        let (x, y) = self.clamp_content(x, y);
         let is_word = |c: Cell| !(c.ch() == b' ' as u32 || c.ch() == 0);
         let cols = self.cols;
         let span = self.line(y).map(|l| {
@@ -1662,18 +1699,121 @@ impl Term {
         }
     }
 
+    // links --------------------------------------------------------------
+
+    /// Highlight the URL under the pointer, if any; true when the highlight
+    /// changed (the caller redraws then).
+    pub fn set_link(&mut self, x: usize, y: usize) -> bool {
+        let new = self.url_span(x, y).map(|(a, b, _)| (y, a, b));
+        if new == self.link {
+            return false;
+        }
+        self.link = new;
+        true
+    }
+
+    /// Drop the link highlight; true when there was one.
+    pub fn clear_link(&mut self) -> bool {
+        self.link.take().is_some()
+    }
+
+    /// The URL under a cell, to open on click.
+    pub fn url_at(&mut self, x: usize, y: usize) -> Option<String> {
+        self.url_span(x, y).map(|(_, _, s)| s)
+    }
+
+    /// The URL covering cell (x, y): its first and last column and the text
+    /// to open. Only http/https/ftp and bare "www." links are recognised, so
+    /// a click can never launch some other scheme's handler. A scheme can sit
+    /// inside a longer run ("[see](https://x.com)"): the link starts at the
+    /// last scheme before the hovered character.
+    fn url_span(&mut self, x: usize, y: usize) -> Option<(usize, usize, String)> {
+        let cols = self.cols;
+        let l = self.line(y)?;
+        let cells = l.cells;
+        // the second half of a wide character belongs to the character
+        let x = if x > 0 && cells.get(x).is_some_and(|c| c.at & A_CONT != 0) { x - 1 } else { x };
+        if !cells.get(x).copied().is_some_and(|c| is_url_char(c.ch())) {
+            return None;
+        }
+        // the maximal run of URL characters around it
+        let mut x0 = x;
+        while x0 > 0 && cells[x0 - 1].at & A_CONT == 0 && is_url_char(cells[x0 - 1].ch()) {
+            x0 -= 1;
+        }
+        let mut x1 = x;
+        while cells.get(x1 + 1).is_some_and(|c| c.at & A_CONT == 0 && is_url_char(c.ch())) {
+            x1 += 1;
+        }
+        // one character per used cell, with its column
+        let mut chars: Vec<(usize, char)> = Vec::new();
+        for i in x0..=x1 {
+            let c = cells[i];
+            if c.at & A_CONT == 0 && let Some(ch) = char::from_u32(c.ch()) {
+                chars.push((i, ch));
+            }
+        }
+        let v: Vec<char> = chars.iter().map(|&(_, c)| c).collect();
+        let col: Vec<usize> = chars.iter().map(|&(i, _)| i).collect();
+        let k = col.iter().position(|&c| c == x)?;
+        // the last scheme (or www.) start at or before the hovered character
+        let mut p = None;
+        for i in 0..=k {
+            let www = v[i..].starts_with(&['w', 'w', 'w', '.']) && (i == 0 || !v[i - 1].is_alphanumeric());
+            if starts_with_scheme(&v[i..]) || www {
+                p = Some(i);
+            }
+        }
+        let p = p?;
+        // sentence punctuation and unbalanced closing brackets are not part of it
+        let mut end = v.len() - 1;
+        while end > p {
+            let seg = &v[p..=end];
+            let last = seg[seg.len() - 1];
+            let unbalanced =
+                |o: char, c: char| seg.iter().filter(|&&x| x == o).count() < seg.iter().filter(|&&x| x == c).count();
+            if ".,;:!?\"'".contains(last) || (last == ')' && unbalanced('(', ')'))
+                || (last == ']' && unbalanced('[', ']'))
+            {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut url: String = v[p..=end].iter().collect();
+        if url.starts_with("www.") {
+            url.insert_str(0, "https://");
+        }
+        // a wide character at the end covers the cell after it too
+        let mut last_col = col[end];
+        if cells[last_col].at & A_WIDE != 0 && last_col + 1 < cols {
+            last_col += 1;
+        }
+        Some((col[p], last_col, url))
+    }
+
     // rendering
     // A pane is drawn as horizontal bands, one per text row (plus the leftover
     // strip below the last one). `band` gathers everything that decides a
     // band's pixels, so the caller can skip bands whose key did not change.
 
-    pub fn bands(area: Rect) -> usize {
-        (area.h.max(0) as usize).div_ceil(font::CELL_H as usize)
+    /// Cell size in pixels at the current zoom (ctrl+wheel).
+    pub fn cell_w(&self) -> i32 {
+        font::CELL_W * self.zoom as i32
+    }
+
+    pub fn cell_h(&self) -> i32 {
+        font::CELL_H * self.zoom as i32
+    }
+
+    pub fn bands(&self, area: Rect) -> usize {
+        (area.h.max(0) as usize).div_ceil(self.cell_h() as usize)
     }
 
     pub fn band(&mut self, vr: usize, area: Rect, focused: bool, blink_on: bool) -> Band<'_> {
-        let cw = font::CELL_W;
-        let chh = font::CELL_H;
+        let scale = self.zoom as i32;
+        let cw = font::CELL_W * scale;
+        let chh = font::CELL_H * scale;
         // everything read before the row is decoded: the returned Band keeps
         // the term borrowed through its cells slice
         let cols = self.cols;
@@ -1688,9 +1828,11 @@ impl Term {
         let cur_vis = self.cursor_visible();
         let rev = self.modes & M_REVSCR != 0;
         let sel_span = self.sel_sorted();
+        let link_line = self.link;
 
         let row = if vr >= vis_rows { None } else { self.line(abs) };
         let cells = row.as_ref().map(|l| l.cells);
+        let wrapped = row.as_ref().is_some_and(|l| l.wrapped);
         let size = row.as_ref().map_or(L_SINGLE, |l| l.size);
         let ver = row.as_ref().map_or(0, |l| l.ver);
         let blink_row = row.is_some_and(|l| l.blink);
@@ -1700,13 +1842,22 @@ impl Term {
             ((area.w / (2 * cw)).max(1) as usize).min((cols / 2).max(1))
         };
 
+        // the highlight never covers a line's untouched padding: an unwrapped
+        // row ends at its last used column, a wrapped one uses its full width
         let sel = match sel_span {
-            Some(((ax, ay), (bx, by))) if cells.is_some() && ay <= abs && abs <= by => Some((
-                if abs == ay { ax } else { 0 },
-                if abs == by { bx } else { cols - 1 },
-            )),
+            Some(((ax, ay), (bx, by))) if cells.is_some() && ay <= abs && abs <= by => {
+                let used = if wrapped { cells.map_or(0, |c| c.len()) } else { cells.map_or(0, used_len) };
+                if used == 0 {
+                    None
+                } else {
+                    let x0 = if abs == ay { ax } else { 0 };
+                    let x1 = (if abs == by { bx } else { cols - 1 }).min(used - 1);
+                    (x0 <= x1).then_some((x0, x1))
+                }
+            }
             _ => None,
         };
+        let link = link_line.filter(|&(ly, _, _)| ly == abs).map(|(_, a, b)| (a, b));
 
         let here = view == 0 && cur_vis && vr == cy && vr < vis_rows && cx < ncol;
         let cursor = match (here, focused, blink_on) {
@@ -1725,7 +1876,7 @@ impl Term {
         };
 
         let rect = Rect::new(area.x, py, area.w, ph);
-        Band { rect, ncol, cells, size, ver, blink_row, reverse: rev, blink_on, sel, cursor, thumb }
+        Band { rect, ncol, cells, size, scale, ver, blink_row, reverse: rev, blink_on, sel, link, cursor, thumb }
     }
 }
 
@@ -1743,11 +1894,13 @@ pub struct Band<'a> {
     ncol: usize,
     cells: Option<&'a [Cell]>,
     size: u8,
+    scale: i32,     // glyph scale (zoom): cells and strokes are this many pixels
     ver: u32,       // the row's content version
     blink_row: bool, // the row has blinking cells: key the phase in
     reverse: bool,  // DECSCNM
     blink_on: bool,
     sel: Option<(usize, usize)>,
+    link: Option<(usize, usize)>, // hovered URL: first and last column
     cursor: Option<(usize, bool)>, // column, focused
     thumb: Option<(i32, i32)>,      // top, height
 }
@@ -1772,6 +1925,9 @@ impl Band<'_> {
         if let Some((a, b)) = self.sel {
             h = hash(h, 1 << 62 | (a as u64) << 16 | b as u64);
         }
+        if let Some((a, b)) = self.link {
+            h = hash(h, 4 << 62 | (a as u64) << 16 | b as u64);
+        }
         if let Some((x, focused)) = self.cursor {
             h = hash(h, 2 << 62 | (x as u64) << 1 | u64::from(focused));
         }
@@ -1786,9 +1942,10 @@ impl Band<'_> {
     }
 
     pub fn draw(&self, c: &mut Canvas) {
-        // double-width and double-height lines stretch every cell
+        // double-width and double-height lines stretch every cell, and so does
+        // the zoom: a double-height glyph at 2x covers 4x4 pixels per pixel
         let sx = if self.size == L_SINGLE { 1 } else { 2 };
-        let (cw, chh) = (font::CELL_W * sx, font::CELL_H);
+        let (cw, chh) = (font::CELL_W * sx * self.scale, font::CELL_H * self.scale);
         let Rect { x, y: py, w, h } = self.rect;
         let pal = font::palette();
         let (def_fg, def_bg) =
@@ -1798,10 +1955,24 @@ impl Band<'_> {
         let glyph = |c: &mut Canvas, px: i32, cell: Cell, fg: u32, bg: u32| {
             let bold = cell.at & A_BOLD != 0;
             match self.size {
-                L_SINGLE => c.glyph(px, py, cell.ch(), fg, bold),
-                L_WIDE => c.glyph_stretched(px, py, cell.ch(), fg, bg, bold, 1, self.rect),
-                L_TOP => c.glyph_stretched(px, py, cell.ch(), fg, bg, bold, 2, self.rect),
-                _ => c.glyph_stretched(px, py, cell.ch(), fg, bg, bold, 2, self.rect),
+                L_SINGLE if self.scale == 1 => c.glyph(px, py, cell.ch(), fg, bold),
+                L_SINGLE => {
+                    c.glyph_stretched(px, py, cell.ch(), fg, bg, bold, self.scale, self.scale, self.rect)
+                }
+                L_WIDE => {
+                    c.glyph_stretched(px, py, cell.ch(), fg, bg, bold, 2 * self.scale, self.scale, self.rect)
+                }
+                _ => c.glyph_stretched(
+                    px,
+                    py,
+                    cell.ch(),
+                    fg,
+                    bg,
+                    bold,
+                    2 * self.scale,
+                    2 * self.scale,
+                    self.rect,
+                ),
             }
         };
         let colors = |cell: Cell| {
@@ -1843,11 +2014,19 @@ impl Band<'_> {
                     glyph(c, px, cell, fg, bg);
                     // the underline belongs to the lower half of a tall line
                     if cell.at & A_UNDER != 0 && self.size != L_TOP {
-                        c.rect(px, py + font::UNDER, cw, 1, fg);
+                        c.rect(px, py + chh - self.scale, cw, self.scale, fg);
                     }
                 }
                 if self.sel.is_some_and(|(a, b)| vx >= a && vx <= b) {
                     c.blend_rect(px, py, cw, chh, font::SEL, 130);
+                }
+            }
+            // a hovered URL is underlined, like in other terminals
+            if let Some((a, b)) = self.link {
+                for vx in a..=b.min(self.ncol.saturating_sub(1)) {
+                    let cell = cells.get(vx).copied().unwrap_or(Cell::blank(DEF_FG, DEF_BG));
+                    let (fg, _) = colors(cell);
+                    c.rect(x + vx as i32 * cw, py + chh - self.scale, cw, self.scale, fg);
                 }
             }
         }
@@ -1862,10 +2041,11 @@ impl Band<'_> {
                     }
                 }
             } else {
-                c.blend_rect(cx, py, cw, 1, font::CURSOR, 150);
-                c.blend_rect(cx, py + chh - 1, cw, 1, font::CURSOR, 150);
-                c.blend_rect(cx, py, 1, chh, font::CURSOR, 150);
-                c.blend_rect(cx + cw - 1, py, 1, chh, font::CURSOR, 150);
+                let t = self.scale;
+                c.blend_rect(cx, py, cw, t, font::CURSOR, 150);
+                c.blend_rect(cx, py + chh - t, cw, t, font::CURSOR, 150);
+                c.blend_rect(cx, py, t, chh, font::CURSOR, 150);
+                c.blend_rect(cx + cw - t, py, t, chh, font::CURSOR, 150);
             }
         }
 
@@ -2148,6 +2328,21 @@ fn is_blank(c: &Cell) -> bool {
 
 fn used_len(cells: &[Cell]) -> usize {
     cells.iter().rposition(|c| !is_blank(c)).map_or(0, |p| p + 1)
+}
+
+/// Characters a URL can be made of (RFC 3986 unreserved + reserved + %).
+fn is_url_char(ch: u32) -> bool {
+    match u8::try_from(ch) {
+        Ok(c) => c.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&c),
+        Err(_) => false,
+    }
+}
+
+fn starts_with_scheme(v: &[char]) -> bool {
+    ["https://", "http://", "ftp://"].iter().any(|s| {
+        let s = s.as_bytes();
+        v.len() >= s.len() && (0..s.len()).all(|j| v[j].eq_ignore_ascii_case(&(s[j] as char)))
+    })
 }
 
 trait SetBit {
@@ -2522,7 +2717,7 @@ mod tests {
         let area = Rect::new(0, 0, 240, 128);
         let mut t = term();
         t.feed(b"one\r\ntwo\r\n");
-        let keys = |t: &mut Term| (0..Term::bands(area)).map(|v| t.band(v, area, true, true).key()).collect::<Vec<_>>();
+        let keys = |t: &mut Term| (0..t.bands(area)).map(|v| t.band(v, area, true, true).key()).collect::<Vec<_>>();
         let before = keys(&mut t);
         t.feed(b"\x1b[1;1HONE\x1b[3;1H");
         let after = keys(&mut t);
@@ -2601,7 +2796,7 @@ mod tests {
         let mut px = vec![font::BG_TERM; (area.w * area.h) as usize];
         {
             let mut c = Canvas::new(area.w, area.h, &mut px);
-            for vr in 0..Term::bands(area) {
+            for vr in 0..t.bands(area) {
                 let band = t.band(vr, area, false, true);
                 keys.push(band.key());
                 band.draw(&mut c);
@@ -2611,7 +2806,7 @@ mod tests {
         t.feed(b"\r\nseven\r\neight");
         let k = t.scrolled as usize;
         t.scrolled = 0;
-        let nband = Term::bands(area);
+        let nband = t.bands(area);
         assert_eq!(k, 2);
         // incremental frame: blit + rotate the keys + redraw only mismatches
         {
@@ -2721,6 +2916,80 @@ mod tests {
         assert!(t.resp.is_empty());
         t.feed(b"\x1b]11;?\x07");
         assert!(!t.resp.is_empty());
+    }
+
+    #[test]
+    fn selection_cannot_start_in_empty_space() {
+        let mut t = Term::new(20, 6);
+        t.feed(b"$ ls\r\nfile1");
+        // below the last printed line: snaps to the end of "file1"
+        t.sel_begin(10, 4);
+        assert_eq!(t.sel, Some(((4, 1), (4, 1))));
+        // far right of a short line: snaps to its last character
+        t.sel_begin(15, 0);
+        assert_eq!(t.sel, Some(((3, 0), (3, 0))));
+        // dragging down from the prompt stops at the content and selects it
+        t.sel_begin(0, 0);
+        t.sel_extend(19, 5);
+        assert_eq!(t.sel_text().as_deref(), Some("$ ls\nfile1"));
+        // a blank line between content is still selectable (it is a newline)
+        let mut t = Term::new(20, 6);
+        t.feed(b"a\r\n\r\nb");
+        t.sel_begin(0, 0);
+        t.sel_extend(19, 3);
+        assert_eq!(t.sel_text().as_deref(), Some("a\n\nb"));
+    }
+
+    #[test]
+    fn urls_are_recognised_and_trimmed() {
+        let mut t = Term::new(60, 3);
+        t.feed(b"see https://example.com/a). more www.foo.bar/x foo://bar/baz");
+        let y = t.hist.len();
+        let (x0, x1, url) = t.url_span(8, y).unwrap();
+        assert_eq!((x0, x1), (4, 24));
+        assert_eq!(url, "https://example.com/a");
+        // a bare www link is opened as https
+        let (_, _, www) = t.url_span(36, y).unwrap();
+        assert_eq!(www, "https://www.foo.bar/x");
+        // only http/https/ftp schemes, so a click cannot launch other handlers
+        assert!(t.url_span(50, y).is_none(), "unknown scheme must not be a link");
+        // plain words are not links
+        assert!(t.url_span(1, y).is_none());
+        // a scheme inside a longer run: the link starts at the scheme
+        let mut t = Term::new(60, 3);
+        t.feed(b"[see](https://example.com/z)");
+        let y = t.hist.len();
+        let (x0, _, url) = t.url_span(20, y).unwrap();
+        assert_eq!(x0, 6, "markdown noise before the scheme is not part of it");
+        assert_eq!(url, "https://example.com/z");
+    }
+
+    #[test]
+    fn hovered_link_keys_into_the_band() {
+        let area = Rect::new(0, 0, 20 * font::CELL_W, font::CELL_H);
+        let mut t = term();
+        t.feed(b"https://example.com");
+        let y = t.hist.len();
+        let k0 = t.band(0, area, false, true).key();
+        assert!(t.set_link(3, y));
+        assert_ne!(t.band(0, area, false, true).key(), k0);
+        assert!(t.clear_link());
+        assert_eq!(t.band(0, area, false, true).key(), k0);
+        assert!(!t.clear_link());
+    }
+
+    #[test]
+    fn zoomed_bands_cover_half_the_rows() {
+        let area = Rect::new(0, 0, 20 * font::CELL_W, 4 * font::CELL_H);
+        let mut t = term();
+        t.feed(b"hi");
+        assert_eq!(t.bands(area), 4);
+        let k1 = t.band(0, area, false, true).key();
+        t.zoom = 2;
+        assert_eq!(t.bands(area), 2);
+        let b = t.band(0, area, false, true);
+        assert_eq!(b.rect().h, font::CELL_H * 2, "a band is one zoomed cell tall");
+        assert_ne!(b.key(), k1, "the zoom is part of the band's pixels");
     }
 
     #[test]
