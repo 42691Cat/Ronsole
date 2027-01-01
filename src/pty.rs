@@ -130,6 +130,43 @@ pub fn resize(fd: RawFd, cols: usize, rows: usize) {
     }
 }
 
+/// Open a URL with the desktop's handler (xdg-open), fully detached: the
+/// child gets its own session, /dev/null for stdio and default signals, and
+/// its exit is reaped by the main loop like a pane shell. The caller only
+/// passes http/https/ftp links, so no other scheme's handler can run.
+pub fn open_url(url: &str) {
+    let Ok(url) = CString::new(url) else { return };
+    let open = CString::new("xdg-open").unwrap();
+    let null = CString::new("/dev/null").unwrap();
+    let argv = [open.as_ptr(), url.as_ptr(), std::ptr::null()];
+    unsafe {
+        match libc::fork() {
+            0 => {
+                libc::setsid();
+                for sig in 1..32 {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut mask);
+                libc::sigprocmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
+                let fd = libc::open(null.as_ptr(), libc::O_WRONLY);
+                if fd >= 0 {
+                    libc::dup2(fd, 0);
+                    libc::dup2(fd, 1);
+                    libc::dup2(fd, 2);
+                    if fd > 2 {
+                        libc::close(fd);
+                    }
+                }
+                libc::execvp(open.as_ptr(), argv.as_ptr());
+                libc::_exit(127);
+            }
+            -1 => {} // fork failed: the link just does not open
+            _ => {}   // the exit is reaped through the signalfd, like a shell
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
